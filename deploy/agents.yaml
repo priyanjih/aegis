@@ -1,0 +1,23 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sre-agent
+  namespace: agents
+  labels: {app: sre-agent}
+spec:
+  selector: {matchLabels: {app: sre-agent}}
+  template:
+    metadata:
+      labels: {app: sre-agent}
+    spec:
+      automountServiceAccountToken: false # Phase 2 adds a projected token (audience: aegis)
+      securityContext: {runAsNonRoot: true, runAsUser: 10001, seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: agent
+          image: aegis-agent:dev
+          env:
+            - {name: AEGIS_URL, value: "http://aegis-gateway.aegis-system:8080"}
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+          resources: {requests: {cpu: 10m, memory: 32Mi}, limits: {cpu: 500m, memory: 256Mi}}
+          volumeMounts: [{name: tmp, mountPath: /tmp}]
+      volumes: [{name: tmp, emptyDir: {}}]

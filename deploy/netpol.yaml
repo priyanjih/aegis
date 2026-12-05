@@ -1,0 +1,140 @@
+# Default deny everywhere, then open exactly three paths:
+#   agents -> gateway:8080      aegis-system -> mcp:8000      k8s-tools -> API server:6443
+# Plus DNS for the namespaces that resolve service names.
+
+# ---------- default deny (ingress + egress) ----------
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: default-deny, namespace: agents}
+spec: {podSelector: {}, policyTypes: [Ingress, Egress]}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: default-deny, namespace: aegis-system}
+spec: {podSelector: {}, policyTypes: [Ingress, Egress]}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: default-deny, namespace: mcp}
+spec: {podSelector: {}, policyTypes: [Ingress, Egress]}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: default-deny, namespace: prod-sim}
+spec: {podSelector: {}, policyTypes: [Ingress, Egress]}
+
+# ---------- DNS ----------
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: allow-dns, namespace: agents}
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: kube-system}}
+          podSelector: {matchLabels: {k8s-app: kube-dns}}
+      ports: [{protocol: UDP, port: 53}, {protocol: TCP, port: 53}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: allow-dns, namespace: aegis-system}
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: kube-system}}
+          podSelector: {matchLabels: {k8s-app: kube-dns}}
+      ports: [{protocol: UDP, port: 53}, {protocol: TCP, port: 53}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: allow-dns, namespace: mcp}
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: kube-system}}
+          podSelector: {matchLabels: {k8s-app: kube-dns}}
+      ports: [{protocol: UDP, port: 53}, {protocol: TCP, port: 53}]
+
+# ---------- agents -> gateway ----------
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: agents-to-gateway, namespace: agents}
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: aegis-system}}
+          podSelector: {matchLabels: {app: aegis-gateway}}
+      ports: [{protocol: TCP, port: 8080}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: gateway-from-agents, namespace: aegis-system}
+spec:
+  podSelector: {matchLabels: {app: aegis-gateway}}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: agents}}
+      ports: [{protocol: TCP, port: 8080}]
+
+# ---------- gateway -> MCP servers ----------
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: gateway-to-mcp, namespace: aegis-system}
+spec:
+  podSelector: {matchLabels: {app: aegis-gateway}}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: mcp}}
+          podSelector: {matchLabels: {aegis.io/component: mcp-server}}
+      ports: [{protocol: TCP, port: 8000}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: mcp-from-gateway, namespace: mcp}
+spec:
+  podSelector: {matchLabels: {aegis.io/component: mcp-server}}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: aegis-system}}
+          podSelector: {matchLabels: {app: aegis-gateway}}
+      ports: [{protocol: TCP, port: 8000}]
+
+# ---------- gateway -> local LLM (Ollama on the WSL host) ----------
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: gateway-to-llm, namespace: aegis-system}
+spec:
+  podSelector: {matchLabels: {app: aegis-gateway}}
+  policyTypes: [Egress]
+  egress:
+    # Model traffic goes through the gateway, so the gateway stays the agents' only exit.
+    # ponytail: any IP on 11434; pin to the k3d network gateway IP with ipBlock if this matters.
+    - ports: [{protocol: TCP, port: 11434}]
+
+# ---------- k8s-tools -> API server ----------
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: k8s-tools-to-apiserver, namespace: mcp}
+spec:
+  podSelector: {matchLabels: {app: k8s-tools}}
+  policyTypes: [Egress]
+  egress:
+    # Policy is checked after the Service DNAT, so the destination is the node's
+    # API server port (6443 on k3s), not 10.43.0.1:443.
+    # ponytail: any IP on 6443; pin to the node IP with ipBlock if this matters.
+    - ports: [{protocol: TCP, port: 6443}]

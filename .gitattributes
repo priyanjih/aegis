@@ -1,0 +1,3 @@
+# LF everywhere: the same working tree is used from Windows and WSL, and
+# Makefile/shell/Dockerfiles break with CRLF. Overrides core.autocrlf.
+* text=auto eol=lf

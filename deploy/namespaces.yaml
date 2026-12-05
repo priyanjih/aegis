@@ -1,0 +1,29 @@
+# Pod Security Admission "restricted" on every namespace: non-root, no privilege
+# escalation, all capabilities dropped, seccomp on. Native, so no Kyverno needed for this.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: agents
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: aegis-system
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: mcp
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: prod-sim
+  labels:
+    pod-security.kubernetes.io/enforce: restricted

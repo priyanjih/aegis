@@ -1,0 +1,31 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: aegis-gateway
+  namespace: aegis-system
+  labels: {app: aegis-gateway}
+spec:
+  selector: {matchLabels: {app: aegis-gateway}}
+  template:
+    metadata:
+      labels: {app: aegis-gateway}
+    spec:
+      automountServiceAccountToken: false # Phase 2 adds a token for TokenReview
+      securityContext: {runAsNonRoot: true, runAsUser: 65532, seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: gateway
+          image: aegis-gateway:dev
+          env:
+            - name: AEGIS_UPSTREAMS
+              # llm = Ollama on the WSL host, outside the cluster (routed, not inspected: out of scope)
+              value: k8s=http://k8s-tools.mcp:8000,github=http://github-mock.mcp:8000,slack=http://slack-mock.mcp:8000,llm=http://host.k3d.internal:11434
+          ports: [{containerPort: 8080}]
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+          resources: {requests: {cpu: 10m, memory: 16Mi}, limits: {cpu: 500m, memory: 128Mi}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: aegis-gateway, namespace: aegis-system}
+spec:
+  selector: {app: aegis-gateway}
+  ports: [{port: 8080, targetPort: 8080}]
