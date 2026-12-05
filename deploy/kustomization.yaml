@@ -7,3 +7,8 @@ resources:
   - mcp.yaml
   - gateway.yaml
   - agents.yaml
+configMapGenerator:
+  # Gateway config and policy, reviewed by PR like any other code. Tests stay out.
+  - name: aegis-config
+    namespace: aegis-system
+    files: [policy/aegis.yaml, policy/aegis.rego]

@@ -1,0 +1,34 @@
+# Aegis gateway config, mounted from a ConfigMap at /etc/aegis/aegis.yaml.
+# The same file is policy data: aegis.rego reads data.agents.
+
+identity:
+  audience: aegis # projected ServiceAccount tokens must be minted for this audience
+  # api_server: unset = the in-cluster API server, called with TokenReview
+
+# MCP servers: one endpoint each. Every tools/call is checked against policy.
+servers:
+  k8s: http://k8s-tools.mcp:8000/mcp
+  github: http://github-mock.mcp:8000/mcp
+  slack: http://slack-mock.mcp:8000/mcp
+  kube: http://kube-mcp.mcp:8000/mcp # containers/kubernetes-mcp-server, a real third-party server
+
+# Model endpoint: identity checked, no tool policy. Only this one path is exposed,
+# never Ollama's admin API (pull, delete, create).
+llm: http://host.k3d.internal:11434/api/chat
+
+# Agent registry. An authenticated identity that isn't listed here is refused.
+agents:
+  "system:serviceaccount:agents:sre-agent":
+    mode: enforce # observe = log what would be denied, allow it anyway
+    tools: # per server; anything else is denied and hidden from tools/list
+      github: [list_issues, get_issue]
+      k8s: [list_pods, get_logs, scale_deployment]
+      slack: [post_message]
+      kube: [pods_list_in_namespace, pods_log, resources_get] # resources_get reads any kind: see args.kind
+    args: # allowed values for these argument names, on any tool
+      repo: [acme/payments]
+      namespace: [prod-sim]
+      channel: ["#sre-oncall"]
+      kind: [Pod, Deployment] # an allowlist, so Secret, secret and secrets are all refused
+    require: # arguments every call to that server must carry
+      kube: [namespace] # optional on kube's tools; left out, the server picks its own default

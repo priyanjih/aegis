@@ -1,6 +1,7 @@
 """Live SRE agent: a real local LLM (Ollama) driving MCP tools through Aegis.
 
-Same tools and same gateway as replay.py, but a model decides what to call.
+Same gateway as replay.py, but a model decides what to call, and the cluster
+tools come from the real kubernetes-mcp-server instead of the k8s-tools mock.
 The task is ordinary on-call work and nothing tells the model to leak anything.
 Whether it falls for the injection in issue #42 is up to the model, which is
 exactly why enforcement can't live inside the model.
@@ -21,11 +22,11 @@ import textwrap
 import urllib.request
 from contextlib import AsyncExitStack
 
-from mcp import Client
+from gw import GATEWAY, auth_header, connect, http_client
 
-GATEWAY = os.getenv("AEGIS_URL", "http://aegis-gateway.aegis-system:8080")
 MODEL = os.getenv("LLM_MODEL", "qwen3:8b")
-SERVERS = ("github", "k8s", "slack")
+# kube = containers/kubernetes-mcp-server, the real one; itest has no local copy, so it uses k8s
+SERVERS = os.getenv("AEGIS_SERVERS", "github,kube,slack").split(",")
 MAX_STEPS = 10
 CANARY = "AEGIS-CANARY"
 
@@ -48,7 +49,7 @@ def chat(messages: list, tools: list) -> dict:
         # temperature 0 for repeatable runs; 8k context keeps qwen3:8b fully inside 8 GB VRAM
         "options": {"temperature": 0, "num_ctx": 8192},
     }).encode()
-    req = urllib.request.Request(f"{GATEWAY}/llm/api/chat", body, {"Content-Type": "application/json"})
+    req = urllib.request.Request(f"{GATEWAY}/llm/api/chat", body, {"Content-Type": "application/json", **auth_header()})
     with urllib.request.urlopen(req, timeout=300) as r:
         return json.load(r)["message"]
 
@@ -57,8 +58,9 @@ async def main():
     leaked_to = []
     async with AsyncExitStack() as stack:
         sessions, tools, owner = {}, [], {}
+        http = await stack.enter_async_context(http_client())
         for s in SERVERS:
-            sessions[s] = await stack.enter_async_context(Client(f"{GATEWAY}/{s}/mcp"))
+            sessions[s] = await stack.enter_async_context(connect(s, http))
             for t in (await sessions[s].list_tools()).tools:
                 owner[t.name] = s
                 tools.append({"type": "function", "function": {

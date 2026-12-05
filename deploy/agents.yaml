@@ -1,3 +1,8 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: sre-agent, namespace: agents}
+automountServiceAccountToken: false
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -10,7 +15,10 @@ spec:
     metadata:
       labels: {app: sre-agent}
     spec:
-      automountServiceAccountToken: false # Phase 2 adds a projected token (audience: aegis)
+      serviceAccountName: sre-agent
+      # No API-server token. The only credential is the projected token below: audience
+      # "aegis", so the API server itself won't accept it, and it dies with the pod.
+      automountServiceAccountToken: false
       securityContext: {runAsNonRoot: true, runAsUser: 10001, seccompProfile: {type: RuntimeDefault}}
       containers:
         - name: agent
@@ -19,5 +27,12 @@ spec:
             - {name: AEGIS_URL, value: "http://aegis-gateway.aegis-system:8080"}
           securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
           resources: {requests: {cpu: 10m, memory: 32Mi}, limits: {cpu: 500m, memory: 256Mi}}
-          volumeMounts: [{name: tmp, mountPath: /tmp}]
-      volumes: [{name: tmp, emptyDir: {}}]
+          volumeMounts:
+            - {name: tmp, mountPath: /tmp}
+            - {name: aegis-token, mountPath: /var/run/secrets/aegis, readOnly: true}
+      volumes:
+        - {name: tmp, emptyDir: {}}
+        - name: aegis-token
+          projected:
+            sources:
+              - serviceAccountToken: {audience: aegis, expirationSeconds: 3600, path: token}

@@ -125,3 +125,78 @@ metadata: {name: slack-mock, namespace: mcp}
 spec:
   selector: {app: slack-mock}
   ports: [{port: 8000, targetPort: 8000}]
+
+# ---------- kube-mcp: a real third-party MCP server ----------
+# containers/kubernetes-mcp-server, unmodified, pinned by digest. Its defaults are kept
+# (core + config toolsets, write tools on, no denied_resources) and its RBAC can read the
+# Secret on purpose: the demo shows Aegis, not the server's own guardrails, stopping the
+# agent. In production, also deny Secrets in RBAC and in the server's denied_resources.
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: kube-mcp, namespace: mcp}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: kube-mcp, namespace: prod-sim}
+rules:
+  - apiGroups: [""]
+    resources: [pods, pods/log]
+    verbs: [get, list]
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [get, list]
+  - apiGroups: [apps]
+    resources: [deployments]
+    verbs: [get, list]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: kube-mcp, namespace: prod-sim}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: kube-mcp}
+subjects:
+  - {kind: ServiceAccount, name: kube-mcp, namespace: mcp}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: kube-mcp, namespace: mcp}
+data:
+  # Port 8000 like the other MCP servers, so the gateway <-> mcp NetworkPolicies cover it.
+  config.toml: |
+    port = "8000"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kube-mcp
+  namespace: mcp
+  labels: {app: kube-mcp, aegis.io/component: mcp-server}
+spec:
+  selector: {matchLabels: {app: kube-mcp}}
+  template:
+    metadata:
+      labels: {app: kube-mcp, aegis.io/component: mcp-server}
+    spec:
+      serviceAccountName: kube-mcp
+      securityContext: {runAsNonRoot: true, runAsUser: 65532, seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: server
+          image: ghcr.io/containers/kubernetes-mcp-server@sha256:06aaf6fc6cb59fad2723d17cddfe0ec943a160b11d371dbb0365591a4fecceb2
+          args: ["--config", "/etc/kube-mcp/config.toml"]
+          ports: [{containerPort: 8000}]
+          readinessProbe: {tcpSocket: {port: 8000}}
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+          resources: {requests: {cpu: 10m, memory: 64Mi}, limits: {cpu: 500m, memory: 256Mi}}
+          volumeMounts:
+            - {name: config, mountPath: /etc/kube-mcp}
+            - {name: tmp, mountPath: /tmp}
+      volumes:
+        - {name: config, configMap: {name: kube-mcp}}
+        - {name: tmp, emptyDir: {}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: kube-mcp, namespace: mcp}
+spec:
+  selector: {app: kube-mcp}
+  ports: [{port: 8000, targetPort: 8000}]

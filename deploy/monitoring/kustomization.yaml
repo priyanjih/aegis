@@ -1,0 +1,10 @@
+# make dashboard: kubectl apply -k deploy/monitoring, then port-forward Grafana.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources: [stack.yaml]
+configMapGenerator:
+  - {name: loki-config, namespace: monitoring, files: [loki.yaml]}
+  - {name: alloy-config, namespace: monitoring, files: [config.alloy]}
+  - {name: grafana-datasources, namespace: monitoring, files: [grafana-datasources.yaml]}
+  - {name: grafana-dashboard-provider, namespace: monitoring, files: [grafana-dashboard-provider.yaml]}
+  - {name: grafana-dashboards, namespace: monitoring, files: [aegis.json]}

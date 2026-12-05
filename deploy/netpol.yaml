@@ -1,5 +1,5 @@
 # Default deny everywhere, then open exactly three paths:
-#   agents -> gateway:8080      aegis-system -> mcp:8000      k8s-tools -> API server:6443
+#   agents -> gateway:8080   aegis-system -> mcp:8000   k8s-tools, kube-mcp, gateway -> API server:6443
 # Plus DNS for the namespaces that resolve service names.
 
 # ---------- default deny (ingress + egress) ----------
@@ -122,8 +122,13 @@ spec:
   policyTypes: [Egress]
   egress:
     # Model traffic goes through the gateway, so the gateway stays the agents' only exit.
-    # ponytail: any IP on 11434; pin to the k3d network gateway IP with ipBlock if this matters.
-    - ports: [{protocol: TCP, port: 11434}]
+    # host.k3d.internal is the k3d Docker network's gateway: always a private address.
+    # Private ranges only, so this rule can never reach the internet.
+    - to:
+        - ipBlock: {cidr: 10.0.0.0/8}
+        - ipBlock: {cidr: 172.16.0.0/12}
+        - ipBlock: {cidr: 192.168.0.0/16}
+      ports: [{protocol: TCP, port: 11434}]
 
 # ---------- k8s-tools -> API server ----------
 ---
@@ -131,10 +136,32 @@ apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata: {name: k8s-tools-to-apiserver, namespace: mcp}
 spec:
-  podSelector: {matchLabels: {app: k8s-tools}}
+  # The two MCP servers that call the Kubernetes API.
+  podSelector: {matchExpressions: [{key: app, operator: In, values: [k8s-tools, kube-mcp]}]}
   policyTypes: [Egress]
   egress:
     # Policy is checked after the Service DNAT, so the destination is the node's
-    # API server port (6443 on k3s), not 10.43.0.1:443.
-    # ponytail: any IP on 6443; pin to the node IP with ipBlock if this matters.
-    - ports: [{protocol: TCP, port: 6443}]
+    # API server port (6443 on k3s), not 10.43.0.1:443. k3d nodes sit on a private
+    # Docker network; private ranges only, so a compromised k8s-tools can't use
+    # 6443 to reach an attacker's server (A-11).
+    - to:
+        - ipBlock: {cidr: 10.0.0.0/8}
+        - ipBlock: {cidr: 172.16.0.0/12}
+        - ipBlock: {cidr: 192.168.0.0/16}
+      ports: [{protocol: TCP, port: 6443}]
+
+# ---------- gateway -> API server (TokenReview) ----------
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: gateway-to-apiserver, namespace: aegis-system}
+spec:
+  podSelector: {matchLabels: {app: aegis-gateway}}
+  policyTypes: [Egress]
+  egress:
+    # Same shape as k8s-tools-to-apiserver: node port 6443 after DNAT, private ranges only.
+    - to:
+        - ipBlock: {cidr: 10.0.0.0/8}
+        - ipBlock: {cidr: 172.16.0.0/12}
+        - ipBlock: {cidr: 192.168.0.0/16}
+      ports: [{protocol: TCP, port: 6443}]
