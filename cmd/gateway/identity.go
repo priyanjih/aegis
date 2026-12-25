@@ -60,7 +60,7 @@ func newTokenReviewer(apiServer, audience string) (*tokenReviewer, error) {
 
 func (t *tokenReviewer) identify(ctx context.Context, token string) (string, error) {
 	if token == "" {
-		return "", errors.New("no bearer token")
+		return "", errors.New("no " + workloadHeader + " header")
 	}
 	key := sha256.Sum256([]byte(token))
 	t.mu.Lock()

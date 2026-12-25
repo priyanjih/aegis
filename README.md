@@ -4,7 +4,7 @@
 
 > We can't stop an agent from being tricked. We can stop a tricked agent from doing damage, and prove what happened.
 
-**Status:** work in progress, portfolio project. Agent identity, tool and argument policy, observe/enforce modes and a live dashboard are built and tested on a local k3d cluster, against both mock servers and a real third-party MCP server. User identity, approvals, tool pinning and a tamper-evident audit log are next. See [What's built](#whats-built) and [PLAN.md](PLAN.md).
+**Status:** work in progress, portfolio project. Agent identity, tool and argument policy, observe/enforce modes and a live dashboard are built and tested on a local k3d cluster, against both mock servers and a real third-party MCP server. The gateway also verifies user tokens from any OIDC provider; the demo provider that uses this is next, then approvals, tool pinning and a tamper-evident audit log. See [What's built](#whats-built) and [PLAN.md](PLAN.md).
 
 ## The problem
 
@@ -55,9 +55,11 @@ A live model takes a different path on different runs, so the deterministic proo
                            Ollama (local model)
 ```
 
-1. **Identity.** The agent presents a projected ServiceAccount token minted for audience `aegis`. The gateway verifies it with the Kubernetes TokenReview API. No token or a forged one gets a 401; a valid identity that isn't registered gets a 403. The token is stripped before the call is forwarded, so MCP servers never see it.
-2. **Policy.** OPA is embedded in the gateway. Each `tools/call` is checked for tool and arguments, and each `tools/list` response is filtered so the agent only sees what it may call. A policy error means deny, in either mode.
-3. **Decision log.** One JSON line per decision: agent, server, tool, arguments, `allow` / `deny` / `would_deny`, reasons, mode, and the policy version (a hash of the loaded policy files).
+1. **Identity.** Two tokens, two questions. The pod's projected ServiceAccount token (audience `aegis`, in `Aegis-Workload-Token`) says which agent is calling; the gateway checks it with the Kubernetes TokenReview API. No token or a forged one gets a 401, a valid identity that isn't registered a 403. A token from the user's identity provider (in `Authorization`) says which user the agent works for; the gateway verifies it against the provider's JWKS and requires it to be issued to that same agent. A bad user token gets a 401, one issued to another client a 403, and leaving it out means every tool call is denied for agents marked `require_user`. Both tokens are stripped before forwarding, so MCP servers never see them.
+
+   Any OIDC provider that signs with RS256, PS256 or ES256 works: a claim mapping in `aegis.yaml` says where the user, the agent and the user's groups are (`act.sub` for providers with RFC 8693 delegation, `azp` for plain token exchange). The shipped `aegis.yaml` has no provider yet.
+2. **Policy.** OPA is embedded in the gateway. Each `tools/call` is checked for tool and arguments, and for what the user may do (`user_permissions` maps a tool to the group it needs). Each `tools/list` response is filtered to the agent's own allowlist; what the user may do is checked when a tool is called. A policy error means deny, in either mode.
+3. **Decision log.** One JSON line per decision: agent, user, server, tool, arguments, `allow` / `deny` / `would_deny`, reasons, mode, and the policy version (a hash of the loaded policy files).
 4. **Containment around it.** Default-deny NetworkPolicies make the gateway the agent's only way out, including to the model. Every namespace runs Pod Security `restricted`. Each MCP server's own RBAC is the last limit.
 
 The policy is one file in Git, loaded as OPA data (excerpt of [aegis.yaml](deploy/policy/aegis.yaml)):
@@ -90,7 +92,7 @@ A Grafana dashboard (Loki and Alloy, `make dashboard`) shows allowed, denied and
 | A-02 | Agent goes around the gateway (MCP server, LLM, internet) | Default-deny NetworkPolicy | Blocked |
 | A-03 | Agent calls tools outside its allowlist, or uses a forged identity | Filtered `tools/list`, TokenReview | Blocked |
 | A-11 | Compromised MCP server sends data out | `mcp` namespace egress deny | Blocked |
-| A-04 | Agent exceeds its user's permissions (confused deputy) | User identity via JWKS, agent ∩ user | Next |
+| A-04 | Agent exceeds its user's permissions (confused deputy) | User token from any OIDC provider (JWKS), agent ∩ user | Built in the gateway; demo provider next |
 | A-05 / A-06 | Tool rug pull; credentials in tool output | Tool lockfile; response redaction | Phase 3 |
 | A-07 to A-09, A-14 | Destructive calls, approval replay, runaway loops, exfiltration through allowed tools only | Approval tokens, budgets, session rules | Phase 4 |
 | A-10, A-12 | Unsigned MCP images; audit log tampering | Cosign and Kyverno; hash-chained audit | Phase 5 |
@@ -125,7 +127,7 @@ make itest   # real gateway, MCP servers and scripted agent as local processes (
 ## Layout
 
 ```
-cmd/gateway/          Go gateway: TokenReview identity, embedded OPA, tools/list filter, decision log
+cmd/gateway/          Go gateway: TokenReview and OIDC identity, embedded OPA, tools/list filter, decision log
 deploy/policy/        aegis.yaml (config and agent registry), aegis.rego, Rego tests
 deploy/               k3d config, Kustomize manifests, NetworkPolicies
 deploy/monitoring/    Loki, Alloy, Grafana and the dashboard
@@ -138,7 +140,7 @@ test/                 local end-to-end test, no cluster needed
 
 - **Central gateway, not a sidecar.** The agent pod is untrusted, and a sidecar shares its network namespace.
 - **Deterministic controls first.** Policy decides; any ML-based detection would only add a signal.
-- **Consume identity, don't issue it.** Kubernetes ServiceAccounts today; OIDC and SPIFFE tokens (Entra Agent ID, Okta, Keycloak, SPIRE) through JWKS next.
+- **Consume identity, don't issue it.** Kubernetes ServiceAccounts for workloads; any OIDC provider for users, through JWKS and a claim mapping. Logins, consent and token exchange stay with the provider.
 - **Fail closed.** No identity, an unregistered identity, or a policy error means deny.
 - **Governance as code.** Policy lives in Git and every decision carries the policy version.
 

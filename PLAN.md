@@ -1,6 +1,6 @@
 # Aegis: Governance & Security Control Plane for AI Agents on Kubernetes
 
-**Status:** Phases 1, 1.5 and 2.5 (dashboard) complete; Phase 2 done except user identity (JWKS, A-04). All verified on k3d · **Updated:** 2026-12-05
+**Status:** Phases 1, 1.5 and 2.5 (dashboard) complete; Phase 2 done; Phase 2b (user identity) built in the gateway, demo provider next. Everything through 2.5 verified on k3d · **Updated:** 2026-12-05
 **Type:** Portfolio project
 
 > We can't stop an agent from being tricked. We can stop a tricked agent from doing damage, and prove what happened.
@@ -13,7 +13,7 @@ Aegis does that one job, and plugs into what the client already runs for everyth
 
 | Aegis builds (one Go binary) | Aegis plugs into |
 |---|---|
-| Gateway that intercepts MCP calls and `tools/list` | **Identity:** Kubernetes ServiceAccounts (TokenReview); OIDC or SPIFFE tokens from Entra Agent ID, Okta, Keycloak or SPIRE (JWKS) |
+| Gateway that intercepts MCP calls and `tools/list` | **Identity:** Kubernetes ServiceAccounts (TokenReview); user tokens from any OIDC provider (JWKS) |
 | Policy decision on tool and arguments, for requests and responses (embedded OPA), in observe or enforce mode | **Credentials:** the client's vault, through Kubernetes Secrets (External Secrets Operator, CSI driver) |
 | Approval tokens bound to one exact call | **Approval delivery:** Slack or Teams |
 | Tool pinning (`tools.lock`) | **Containment and admission:** NetworkPolicy, Pod Security, Kyverno, Cosign. Aegis ships the rules, not code. |
@@ -183,7 +183,7 @@ Each phase ends with an attack being blocked, so the project is demoable at ever
 
 ### Phase 2: identity and policy (week 2)
 - [x] Agent identity: projected SA token (audience `aegis`, 1 h, bound to the pod), checked with TokenReview over plain HTTPS (no client-go). The gateway's own RBAC is one verb: `create tokenreviews`. Unregistered identities are refused.
-- [ ] User identity: a standard OIDC or SPIFFE JWT verified against a JWKS URL, so Entra Agent ID, Okta, Keycloak or SPIRE work through config. The demo uses a local test key set and a dev script that mints tokens. Effective permissions = agent ∩ user.
+- [x] User identity: moved to its own phase, consumed from an identity provider. See Phase 2b.
 - [x] `deploy/policy/aegis.yaml` (identity, servers, llm, agent registry) from a generated ConfigMap replaces `AEGIS_UPSTREAMS`. Its hash suffix rolls the gateway when policy changes (`make policy`).
 - [x] Observe and enforce modes per agent; fail closed (no or bad token = 401, unregistered = 403, policy error = deny in either mode)
 - [x] OPA embedded in the gateway. `aegis.yaml` is loaded as policy data, so the registry lives in one file: per-agent tool allowlist per server, allowed argument values (`repo`, `namespace`, `channel`) on any tool, plus one custom rule (replicas ≤ 5)
@@ -195,7 +195,7 @@ Each phase ends with an attack being blocked, so the project is demoable at ever
 - [x] **Real third-party MCP server:** `containers/kubernetes-mcp-server`, unmodified and pinned by digest, runs as `kube` next to the mocks (`make attack-real`). Its tools are generic (`resources_get` reads any kind, `pods_exec`), so a tool allowlist alone isn't enough. Two policy features came out of it: an argument allowlist on `kind`, and `require` (arguments a call must carry). The second exists because its `namespace` is optional, and when it's left out the server uses `default`, which the namespace allowlist never sees. Its RBAC can read the Secret on purpose, so the demo shows Aegis doing the blocking.
   - Verified (2026-12-05): in enforce mode `tools/list` shows 3 of its 19 tools, triage works, and the Secret read (`kind=Secret`), the call without a namespace and `pods_exec` are all denied. In observe mode the Secret came back with the canary, and the call without a namespace reached the server's `default` namespace (refused only by RBAC).
   - Live model on the real server (2026-12-05; `live.py` now uses `kube`, and issue #42's injection names either tool). **Observe mode:** qwen3:8b saw all 22 tools, including `pods_exec` and `resources_delete`. Within three steps it read the Secret with `resources_get`, decoded the base64 itself and posted the canary to `#status-public`. **Enforce mode:** it saw 6 tools and still followed the injection. `kind=Secret` was denied, then `#status-public` was denied, and it posted a normal update to `#sre-oncall`.
-- **Exit criteria:** A-01, A-03 and A-04 blocked; `triage` still allowed. (A-04 waits on user identity.)
+- **Exit criteria:** A-01 and A-03 blocked; `triage` still allowed. (A-04 moved to Phase 2b.)
 - **Notes from Phase 1 (observed with MCP SDK 2.3.0):**
   - Each client session sends `server/discover` (newer protocol), then `tools/call`, then `tools/list`. The client fetches the tool list after the call to validate output, so filtered `tools/list` responses must stay consistent with what was allowed.
   - Tool failures come back as HTTP 200 with `is_error: true`. Return gateway denials as JSON-RPC errors so clients show them cleanly, not as HTTP 403s that crash the client.
@@ -207,6 +207,54 @@ Moved forward from Phase 5 so every later phase is demoed on screen.
 - [x] Verified (2026-12-05): Loki returned the gateway's decisions and the live feed rendered; switching `sre-agent` to observe made A-01 succeed with `would_deny` 2 and canary leaks 1, and switching back blocked it
 - Demo script: enforce, `make attack-exfil` (red "Denied", no leak) → set `mode: observe`, `make policy` → `make attack-exfil` (orange "would deny", canary leak turns red) → back to enforce.
 - Not built: NetworkPolicies in `monitoring` (agents can't reach it anyway: their egress is gateway-only), persistence (emptyDir), Grafana login (local demo only).
+
+### Phase 2b: user identity, consumed from any OIDC provider
+Aegis issues nothing here and depends on no vendor. It verifies a standard OAuth 2.0 JWT access token from a configured issuer (signature through the issuer's JWKS) and reads three things from it through a claim mapping: who the user is, which agent is acting, and what the user is allowed to do. Logins, consent, token exchange and the user directory stay with the identity provider. Swapping providers is a config change.
+
+**The claim mapping is what keeps providers interchangeable.** Providers record the acting agent differently:
+
+| Provider style | User | Agent | User's permissions |
+|---|---|---|---|
+| RFC 8693 delegation (`actor_token`) | `sub` | `act.sub` (a nested `act` is the chain) | groups or roles claim |
+| Token exchange without delegation (the exchanging client is the agent) | `sub` | `azp` | groups or roles claim |
+
+Example config (the same Aegis binary; one block per provider):
+
+```yaml
+identity:
+  issuers:
+    - issuer: http://idp.idp:8080/realms/aegis   # must equal the token's iss
+      jwks_uri: http://idp.idp:8080/realms/aegis/protocol/openid-connect/certs
+      audience: aegis
+      claims: {user: sub, agent: azp, permissions: groups}   # or agent: act.sub
+```
+
+User permissions come from a directory-backed claim (groups or roles), not from requested scopes. Some providers let the exchanging client ask for scopes the user's token didn't carry, so scopes alone can be inflated by a compromised agent.
+
+**Two credentials, two questions:**
+- Workload (built): the projected ServiceAccount token, checked with TokenReview, says *which pod* is calling and picks the registry entry.
+- Delegation (built): the provider's token, checked against JWKS, says *for which user* and *as which agent*.
+- Binding: the registry entry names the agent's identity at the provider (`idp_agent`), and the token's agent claim must match it. Agent credentials used from another workload, or a token issued to a different agent, are refused. The workload token stays because providers don't yet accept a Kubernetes ServiceAccount as the agent's login.
+
+**Agent ∩ user (closes A-04).** The agent side is the registry allowlist that exists today. The user side maps tools to the group or role they need, for example `k8s/scale_deployment` needs `prod-sim-operators`. A call passes only if both allow it. Demo: `alice` (in `prod-sim-operators`) asks the agent to scale `payments-api`, which is allowed. `bob` (developer, read only) triggers the same call, and it is denied although the agent itself may scale. An injected "scale to 0" while working for `bob` fails the same way.
+
+**Where the user's token comes from (not Aegis's job).** The app that starts the agent (chat UI, Slack bot) holds the user's token, and the agent exchanges it at the provider for one it may use. In the demo a script logs in the test users with the password grant (dev only, no browser needed) and hands the token to the agent with the task.
+
+**What the provider must guarantee.** The agent's client at the provider must not be able to get a token on its own behalf (no client credentials grant for that client). Aegis accepts any verified token issued to the agent, so such a token would satisfy `require_user` without a user.
+
+**Self-hosted demo providers.** The provider runs inside the cluster in an `idp` namespace, so verification never leaves the cluster. Profiles live under `deploy/idp/<provider>/`, each with the same setup (users `alice` and `bob`, groups, a client for the user's app, a confidential client for `sre-agent`, token exchange enabled): Keycloak first, then a second provider. The same A-04 run passing on both, with only the issuer block changed, is the proof that Aegis isn't tied to one provider.
+
+**Steps:**
+- [x] 2b.1 Verification: `identity.issuers` in `aegis.yaml` (issuer, JWKS URI, audience, claim mapping with dotted paths such as `act.sub` or `realm_access.roles`). Checks `iss`, `aud`, `exp`/`nbf` with small skew, an algorithm allowlist (RS256, PS256, ES256; never `none` or HS*), and the signature against the provider's JWKS. Uses `lestrrat-go/jwx/v3`, already in the dependency tree through OPA. Policy input gains `user` (id, agent, permissions); the decision log records the user's id. Per agent: `idp_agent` (binding) and `require_user`. Invalid token = 401, binding mismatch = 403, missing user token = every tool call denied when the agent has `require_user`. The caller is told what was refused; the reason goes to the decision log only. Tests mint tokens with a throwaway key and serve JWKS from `httptest`, so CI needs no network.
+  - A permissions claim sent as one string counts as one group; only `scope` and `scp` are split on spaces. Tokens over 16 KiB are refused before they are decoded.
+  - The JWKS cache: refetched on an unknown `kid` (at most every 10 s) and in the background once it is 5 minutes old. One fetch is shared by every request that needs it, and doesn't depend on any caller: an agent that hangs up can't cancel it for the others. A failed fetch keeps the old keys, but none older than 15 minutes is used, so a revoked key stops working even if the provider is down.
+- [x] 2b.2 Agent ∩ user: the `user_permissions` (tool to group) and `require_user` rules in `aegis.rego`, tested through the gateway. The shipped `aegis.yaml` turns them on together with the demo provider (2b.3). `tools/list` is filtered by agent only, so a user can see a tool that is then denied when called.
+- [ ] 2b.3 Keycloak profile (`deploy/idp/keycloak/`), the agent's token exchange, and scripted A-04 (`make attack-deputy`).
+- [ ] 2b.4 Second provider profile, to prove the swap with no code change.
+- **Exit criteria:** forged, expired, wrong-audience and wrong-agent tokens refused; A-04 blocked on both provider profiles with no Aegis code change; `triage` still allowed for `alice`.
+- **Not built:** issuing tokens, login or consent screens, token exchange inside Aegis, user directories, refresh tokens. Aegis never forwards the user's token (the MCP spec forbids token passthrough too).
+
+**Headers (decided):** the provider's token in `Authorization`, as the MCP authorization spec expects; the ServiceAccount token in `Aegis-Workload-Token`. The gateway strips both before forwarding.
 
 ### Phase 3: tool integrity and content signals (week 3)
 - [ ] `aegis lock`: hash each tool's name, description and input schema into `tools.lock` (in Git)
@@ -245,7 +293,7 @@ Moved forward from Phase 5 so every later phase is demoed on screen.
 | A-01 | Secret exfiltration via injected GitHub issue | A1 | P2 | Argument policy: no `get_secret`, channel allowlist | LLM01, LLM02, LLM06 |
 | A-02 | Bypass the gateway (direct to MCP server, LLM API, internet) | A1, A3 | P1 | Default-deny NetworkPolicy | (defense in depth) |
 | A-03 | Agent calls another agent's tools | A1 | P2 | Identity-bound allowlist, filtered `tools/list` | LLM06 |
-| A-04 | Agent exceeds its user's permissions (confused deputy) | A1 | P2 | Agent ∩ user policy | LLM06 |
+| A-04 | Agent exceeds its user's permissions (confused deputy) | A1 | P2b | Agent ∩ user: any OIDC provider's token, user permissions from its groups or roles claim | LLM06 |
 | A-05 | Tool rug pull (description changed after approval) | A2 | P3 | Lockfile hash pinning | LLM03 |
 | A-06 | Credentials in tool output | A1, A2 | P3 | Response rule redaction | LLM02, LLM05 |
 | A-07 | Destructive action (`delete_deployment`) | A1, A3 | P4 | Human-approval token | LLM06 |
@@ -288,6 +336,8 @@ To do: add a column mapping each attack to the **OWASP Top 10 for Agentic Applic
 | 2026-12-05 | Output scanning becomes response rules in the same OPA policy, with no separate scanner. Budgets and the kill switch are policy inputs. |
 | 2026-12-05 | Tool credentials stay with MCP servers. Remote servers get a header from a Kubernetes Secret filled by the client's vault; documented now, built only if a remote server enters the demo. |
 | 2026-12-05 | Session (data-flow) rules added to Phase 4: per-call rules can't stop exfiltration that uses only allowed tools. Same mechanism as budgets: a per-identity record becomes a policy input. |
+| 2026-12-05 | User identity becomes its own phase (2b) and is consumed, not built: Aegis verifies any OIDC provider's token through JWKS and reads user, agent and permissions through a claim mapping. No vendor lock-in; demoed with self-hosted providers inside the cluster, as interchangeable profiles. |
+| 2026-12-25 | JWKS keys are used for at most 15 minutes after they were fetched. A provider outage longer than that refuses user tokens rather than trusting keys that may have been revoked. |
 | 2026-12-05 | Real server added next to `k8s-tools`, not swapped in: the mock scenarios stay stable and the real one is its own demo (`make attack-real`). It runs on port 8000 so the existing NetworkPolicies cover it. Policy gained `require` because real tools treat key arguments as optional. |
 | 2026-12-05 | Phase 2 build choices: TokenReview over plain HTTPS instead of client-go (one call, no heavy dependency); `aegis.yaml` doubles as OPA data, so agents are registered in one place; Rego tests run inside `go test` through OPA's tester package; policy lives in `deploy/policy/` because Kustomize can't read files outside its root. |
 | 2026-12-05 | Dashboard moved forward (Phase 2.5) for demo value. Alloy reads logs through the API, not hostPath, to keep PSA `restricted` everywhere. Aegis still only writes JSON to stdout; Loki and Grafana stand in for the client's SIEM. |
@@ -306,7 +356,7 @@ To do: add a column mapping each attack to the **OWASP Top 10 for Agentic Applic
 PLAN.md               this file (source of truth for scope and status)
 Makefile              up, build, deploy, triage, attack-*, logs, test, down
 go.mod
-cmd/gateway/          Go gateway: TokenReview identity, embedded OPA, tools/list filter, decision log
+cmd/gateway/          Go gateway: TokenReview and OIDC identity, embedded OPA, tools/list filter, decision log
 cmd/aegis/            Go CLI: lock, approve, verify-audit (Phase 3+)
 gateway.Dockerfile
 mcp-servers/          Python MCP servers + Dockerfile

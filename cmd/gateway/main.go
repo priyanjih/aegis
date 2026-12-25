@@ -2,10 +2,12 @@
 // agent tool calls.
 //
 // Every request needs a Kubernetes ServiceAccount token minted for the
-// configured audience (checked with TokenReview), from an agent listed in
-// aegis.yaml. Each tools/call is checked against the Rego policy, tools/list
-// responses show only the tools the agent may call, and every decision is
-// written as one JSON log line.
+// configured audience (checked with TokenReview, sent in Aegis-Workload-Token),
+// from an agent listed in aegis.yaml. A request made for a user also carries
+// that user's token from an OIDC provider (Authorization: Bearer), verified
+// against the provider's JWKS and bound to the agent. Each tools/call is checked
+// against the Rego policy, tools/list responses show only the tools the agent
+// may call, and every decision is written as one JSON log line.
 package main
 
 import (
@@ -33,15 +35,21 @@ import (
 // gateway buffers each one to inspect it, so it must not accept unbounded input.
 const maxBody = 1 << 20
 
+// workloadHeader carries the agent pod's ServiceAccount token. Authorization is
+// left for the user's token from the identity provider, where MCP clients put it.
+const workloadHeader = "Aegis-Workload-Token"
+
 type config struct {
 	Identity struct {
-		Audience  string `json:"audience"`
-		APIServer string `json:"api_server"`
+		Audience  string         `json:"audience"`
+		APIServer string         `json:"api_server"`
+		Issuers   []issuerConfig `json:"issuers"`
 	} `json:"identity"`
 	Servers map[string]string `json:"servers"`
 	LLM     string            `json:"llm"`
 	Agents  map[string]struct {
-		Mode string `json:"mode"`
+		Mode     string `json:"mode"`
+		IdpAgent string `json:"idp_agent"` // the provider's agent claim must equal this
 	} `json:"agents"`
 }
 
@@ -89,25 +97,32 @@ func setup(ctx context.Context, path string, log *slog.Logger) (http.Handler, er
 	if err != nil {
 		return nil, err
 	}
-	log.Info("aegis gateway starting", "servers", len(cfg.Servers), "agents", len(cfg.Agents), "policy", pol.version)
+	log.Info("aegis gateway starting", "servers", len(cfg.Servers), "agents", len(cfg.Agents),
+		"issuers", len(cfg.Identity.Issuers), "policy", pol.version)
 	return newHandler(&cfg, ids, pol, log)
 }
 
 type gateway struct {
-	ids   *tokenReviewer
-	pol   *policy
-	modes map[string]string // registered agent -> enforce | observe
-	log   *slog.Logger
+	ids      *tokenReviewer
+	users    *oidc
+	pol      *policy
+	modes    map[string]string // registered agent -> enforce | observe
+	idpAgent map[string]string // registered agent -> its identity at the provider
+	log      *slog.Logger
 }
 
 func newHandler(cfg *config, ids *tokenReviewer, pol *policy, log *slog.Logger) (http.Handler, error) {
-	g := &gateway{ids: ids, pol: pol, modes: map[string]string{}, log: log}
+	users, err := newOIDC(cfg.Identity.Issuers)
+	if err != nil {
+		return nil, err
+	}
+	g := &gateway{ids: ids, users: users, pol: pol, modes: map[string]string{}, idpAgent: map[string]string{}, log: log}
 	for agent, a := range cfg.Agents {
 		mode := cmp.Or(a.Mode, "enforce")
 		if mode != "enforce" && mode != "observe" {
 			return nil, fmt.Errorf("agent %s: mode %q, want enforce or observe", agent, a.Mode)
 		}
-		g.modes[agent] = mode
+		g.modes[agent], g.idpAgent[agent] = mode, a.IdpAgent
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, "ok") })
@@ -150,7 +165,9 @@ func proxyTo(target *url.URL, modify func(*http.Response) error) *httputil.Rever
 			pr.SetURL(target)
 			pr.Out.URL.Path, pr.Out.URL.RawPath = target.Path, "" // the endpoint itself, not target+request path
 			pr.SetXForwarded()
-			pr.Out.Header.Del("Authorization") // the agent's token is for Aegis; upstreams never see it
+			// Both tokens are for Aegis; upstreams never see them (and MCP forbids token passthrough).
+			pr.Out.Header.Del("Authorization")
+			pr.Out.Header.Del(workloadHeader)
 		},
 		FlushInterval:  -1, // flush every write: MCP responses may be SSE streams
 		ModifyResponse: modify,
@@ -241,42 +258,65 @@ func caseDuplicate(v any) string {
 
 // decision is one line of the decision log: what dashboards and audits read.
 type decision struct {
-	agent, server, method, tool, mode, result string
-	args                                      map[string]any
-	reasons                                   []string
-	status                                    int
+	agent, user, server, method, tool, mode, result string
+	args                                            map[string]any
+	reasons                                         []string
+	status                                          int
 }
 
 func (g *gateway) record(r *http.Request, start time.Time, d decision) {
 	// ponytail: arguments are logged as sent. Phase 3 redaction rules must cover this log too.
-	g.log.Info("decision", "agent", d.agent, "server", d.server, "method", d.method, "tool", d.tool,
+	g.log.Info("decision", "agent", d.agent, "user", d.user, "server", d.server, "method", d.method, "tool", d.tool,
 		"args", d.args, "decision", d.result, "reasons", d.reasons, "mode", d.mode, "policy", g.pol.version,
 		"status", d.status, "ms", time.Since(start).Milliseconds(), "src", r.RemoteAddr)
 }
 
-// authenticate resolves the caller to a registered agent, or refuses the request.
-func (g *gateway) authenticate(w http.ResponseWriter, r *http.Request, server string, start time.Time) (agent, mode string, ok bool) {
-	agent, err := g.ids.identify(r.Context(), bearer(r))
+// authenticate resolves the caller to a registered agent and, when the request
+// carries a user token, to the user it acts for. It refuses anything it can't verify.
+// The caller learns what was refused; why (which can name internal addresses) is only logged.
+func (g *gateway) authenticate(w http.ResponseWriter, r *http.Request, server string, start time.Time) (agent, mode string, u *user, ok bool) {
+	var userID string
+	refuse := func(status int, reason string, why error) (string, string, *user, bool) {
+		logged := reason
+		if why != nil {
+			logged += ": " + why.Error()
+		}
+		g.record(r, start, decision{agent: agent, user: userID, server: server, result: "deny", reasons: []string{logged}, status: status})
+		http.Error(w, "aegis: "+reason, status)
+		return "", "", nil, false
+	}
+	var err error
+	agent, err = g.ids.identify(r.Context(), strings.TrimSpace(r.Header.Get(workloadHeader)))
 	if err != nil {
-		g.record(r, start, decision{server: server, result: "deny", reasons: []string{"unauthenticated: " + err.Error()}, status: 401})
-		http.Error(w, "aegis: unauthenticated", http.StatusUnauthorized)
-		return "", "", false
+		return refuse(http.StatusUnauthorized, "unauthenticated", err)
 	}
 	if mode, ok = g.modes[agent]; !ok {
-		g.record(r, start, decision{agent: agent, server: server, result: "deny", reasons: []string{"agent is not registered"}, status: 403})
-		http.Error(w, "aegis: agent is not registered", http.StatusForbidden)
+		return refuse(http.StatusForbidden, "agent is not registered", nil)
 	}
-	return agent, mode, ok
+	if raw := bearer(r); raw != "" {
+		if u, err = g.users.verify(r.Context(), raw); err != nil {
+			return refuse(http.StatusUnauthorized, "user token rejected", err)
+		}
+		userID = u.ID
+		// The token must have been issued to this workload's agent, not another client.
+		if want := g.idpAgent[agent]; want == "" || u.Agent != want {
+			return refuse(http.StatusForbidden, fmt.Sprintf("user token was issued to %q, not to this agent", u.Agent), nil)
+		}
+	}
+	return agent, mode, u, true
 }
 
 func (g *gateway) mcp(server string, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
-		agent, mode, ok := g.authenticate(w, r, server, start)
+		agent, mode, u, ok := g.authenticate(w, r, server, start)
 		if !ok {
 			return
 		}
 		d := decision{agent: agent, server: server, mode: mode, result: "deny", status: 400}
+		if u != nil {
+			d.user = u.ID
+		}
 		refuse := func(status int, reason string) {
 			d.status, d.reasons = status, []string{reason}
 			g.record(r, start, d)
@@ -315,7 +355,11 @@ func (g *gateway) mcp(server string, next http.Handler) http.Handler {
 		switch {
 		case msg.method == "tools/call":
 			d.tool, d.args = msg.tool, msg.args
-			reasons, err := g.pol.check(r.Context(), map[string]any{"agent": agent, "server": server, "tool": d.tool, "args": d.args})
+			in := map[string]any{"agent": agent, "server": server, "tool": d.tool, "args": d.args}
+			if u != nil {
+				in["user"] = u
+			}
+			reasons, err := g.pol.check(r.Context(), in)
 			switch {
 			case err != nil: // fail closed, whatever the mode
 				d.reasons = []string{"policy error: " + err.Error()}
@@ -356,14 +400,18 @@ func (g *gateway) mcp(server string, next http.Handler) http.Handler {
 func (g *gateway) llm(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
-		agent, _, ok := g.authenticate(w, r, "llm", start)
+		agent, _, u, ok := g.authenticate(w, r, "llm", start)
 		if !ok {
 			return
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, maxBody)
 		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 		next.ServeHTTP(rec, r)
-		g.log.Info("llm_call", "agent", agent, "status", rec.status, "ms", time.Since(start).Milliseconds())
+		userID := ""
+		if u != nil {
+			userID = u.ID
+		}
+		g.log.Info("llm_call", "agent", agent, "user", userID, "status", rec.status, "ms", time.Since(start).Milliseconds())
 	})
 }
 

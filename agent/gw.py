@@ -1,7 +1,8 @@
 """Connections to the Aegis gateway, carrying the agent's identity.
 
-The token is a projected ServiceAccount token minted for audience "aegis". The
-kubelet rotates the file, so it is re-read for every connection.
+Aegis-Workload-Token holds the projected ServiceAccount token (audience "aegis"),
+which proves which pod is calling. The kubelet rotates the file, so it is re-read
+for every connection. Authorization is left for the user's token.
 """
 
 import os
@@ -18,7 +19,7 @@ def auth_header(token: str | None = None) -> dict:
     if token is None:
         with open(TOKEN_FILE) as f:
             token = f.read().strip()
-    return {"Authorization": f"Bearer {token}"}
+    return {"Aegis-Workload-Token": token}
 
 
 def http_client(token: str | None = None) -> httpx2.AsyncClient:

@@ -422,7 +422,7 @@
             "uid": "loki"
           },
           "refId": "A",
-          "expr": "{app=\"aegis-gateway\"} | json msg, decision, agent, server, tool, args, mode, policy, reason=\"reasons[0]\" | msg=\"decision\" | line_format `{{ printf \"%-10s\" (upper .decision) }} {{ .server }}/{{ .tool }}   agent={{ trimPrefix \"system:serviceaccount:\" .agent }}   args={{ .args }}   {{ .reason }}   ({{ .mode }}, policy {{ .policy }})`",
+          "expr": "{app=\"aegis-gateway\"} | json msg, decision, agent, user, server, tool, args, mode, policy, reason=\"reasons[0]\" | msg=\"decision\" | line_format `{{ printf \"%-10s\" (upper .decision) }} {{ .server }}/{{ .tool }}   agent={{ trimPrefix \"system:serviceaccount:\" .agent }}   user={{ or .user \"-\" }}   args={{ .args }}   {{ .reason }}   ({{ .mode }}, policy {{ .policy }})`",
           "legendFormat": "",
           "queryType": "range"
         }
