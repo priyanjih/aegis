@@ -1,6 +1,6 @@
 # Aegis: Governance & Security Control Plane for AI Agents on Kubernetes
 
-**Status:** Phases 1, 1.5 and 2.5 (dashboard) complete; Phase 2 done; Phase 2b (user identity) built in the gateway, demo provider next. Everything through 2.5 verified on k3d · **Updated:** 2026-12-05
+**Status:** Phases 1, 1.5 and 2.5 (dashboard) complete; Phase 2 done; Phase 2b (user identity) built in the gateway, demo provider next. Everything through 2.5 verified on k3d · **Updated:** 2026-12-25
 **Type:** Portfolio project
 
 > We can't stop an agent from being tricked. We can stop a tricked agent from doing damage, and prove what happened.
@@ -111,7 +111,8 @@ A hijacked agent obeys, and the canary lands in a public Slack channel.
 ```
 agents ns                aegis-system ns                 mcp ns (sandboxed)
 [sre-agent] ──SA token──► [Aegis gateway] ─────────────► [k8s-tools] ──RBAC──► prod-sim ns
-  │ egress: gateway only    ├─ identity: TokenReview / JWKS  [github-mock]
+  │ egress: gateway only    ├─ limits: connections, sizes    [kube-mcp]
+  │                         ├─ identity: TokenReview / JWKS  [github-mock]
   └─✗ direct MCP/LLM/net    ├─ OPA: tool + argument policy   [slack-mock]
                             ├─ tool pin check (lockfile)       │ egress: none
                             ├─ response rules (same OPA)       └─✗ exfil blocked
@@ -128,6 +129,23 @@ Layers, from outermost in:
 2. **Admission** (PSA, Kyverno): only hardened, signed workloads run.
 3. **Gateway** (Aegis): identity, policy, integrity, oversight, audit on every tool call.
 4. **Tool credentials** (RBAC): each MCP server's own ServiceAccount is the final limit.
+
+**One call through the gateway** (built). Each step can refuse, and nothing is unpacked before it was counted:
+
+```
+connection   at most 64 open per address                                   else closed
+headers      at most 32 KiB, within 10 s                                   else 431
+identity     workload token (TokenReview), then user token (JWKS)          else 401 / 403
+queue        8 requests in progress per agent                              else wait
+size         at most 1 MiB, 10,000 keys and values, 100 levels, UTF-8      else 413 / 400
+decode       exact keys, no two that differ only in case                   else 400
+policy       agent ∩ user, tool, arguments (OPA)                           else JSON-RPC error
+forward      re-encoded from what was checked, both tokens removed
+response     headers at most 64 KiB; tools/list has the same size limits   else 502
+log          one decision line
+```
+
+A request of up to 1 KiB is read before it queues, so a cancel doesn't wait behind the call it cancels. The limits are constants in `cmd/gateway/main.go`, set by flooding a gateway with the pod's memory limit; `GOMEMLIMIT` in `deploy/gateway.yaml` makes Go clean up before that limit. They aren't settings until someone needs other values.
 
 ## 7. Tech stack
 
@@ -304,6 +322,7 @@ User permissions come from a directory-backed claim (groups or roles), not from 
 | A-12 | Audit log tampering | (stretch) | P5 | Hash chain and verifier | (none) |
 | A-13 | Over-eager agent pastes a credential into an internal channel (no attacker; seen live with qwen3:8b) | A3 | P2, P3 | No `get_secret` for `sre-agent`; response rule redaction | LLM02, LLM06 |
 | A-14 | Exfiltration through allowed tools only: the injection makes the agent paste pod logs into a public issue comment | A1 | P4 | Session rule: `untrusted` + `private` touched, so a `public` sink needs approval | LLM01, LLM02 |
+| A-16 | One pod or MCP server floods the gateway until it runs out of memory, which stops every agent | A1, A2 | P2b | Limits on connections per address, headers, message size, JSON items and nesting, and requests in progress per agent | LLM10 |
 
 To do: add a column mapping each attack to the **OWASP Top 10 for Agentic Applications**.
 
@@ -338,6 +357,8 @@ To do: add a column mapping each attack to the **OWASP Top 10 for Agentic Applic
 | 2026-12-05 | Session (data-flow) rules added to Phase 4: per-call rules can't stop exfiltration that uses only allowed tools. Same mechanism as budgets: a per-identity record becomes a policy input. |
 | 2026-12-05 | User identity becomes its own phase (2b) and is consumed, not built: Aegis verifies any OIDC provider's token through JWKS and reads user, agent and permissions through a claim mapping. No vendor lock-in; demoed with self-hosted providers inside the cluster, as interchangeable profiles. |
 | 2026-12-25 | JWKS keys are used for at most 15 minutes after they were fetched. A provider outage longer than that refuses user tokens rather than trusting keys that may have been revoked. |
+| 2026-12-25 | The gateway keeps unpacking whole messages, behind limits. Unpacking only what the policy reads was tried: it needs the same queue, and hides nested values from the policy, so a rule on one would silently never match. |
+| 2026-12-25 | Connections are limited per source address, before identity is known, because connections alone could crash the gateway without a token. Agents behind one shared proxy would share the limit. |
 | 2026-12-05 | Real server added next to `k8s-tools`, not swapped in: the mock scenarios stay stable and the real one is its own demo (`make attack-real`). It runs on port 8000 so the existing NetworkPolicies cover it. Policy gained `require` because real tools treat key arguments as optional. |
 | 2026-12-05 | Phase 2 build choices: TokenReview over plain HTTPS instead of client-go (one call, no heavy dependency); `aegis.yaml` doubles as OPA data, so agents are registered in one place; Rego tests run inside `go test` through OPA's tester package; policy lives in `deploy/policy/` because Kustomize can't read files outside its root. |
 | 2026-12-05 | Dashboard moved forward (Phase 2.5) for demo value. Alloy reads logs through the API, not hostPath, to keep PSA `restricted` everywhere. Aegis still only writes JSON to stdout; Loki and Grafana stand in for the client's SIEM. |
@@ -356,7 +377,7 @@ To do: add a column mapping each attack to the **OWASP Top 10 for Agentic Applic
 PLAN.md               this file (source of truth for scope and status)
 Makefile              up, build, deploy, triage, attack-*, logs, test, down
 go.mod
-cmd/gateway/          Go gateway: TokenReview and OIDC identity, embedded OPA, tools/list filter, decision log
+cmd/gateway/          Go gateway: TokenReview and OIDC identity, embedded OPA, tools/list filter, limits, decision log
 cmd/aegis/            Go CLI: lock, approve, verify-audit (Phase 3+)
 gateway.Dockerfile
 mcp-servers/          Python MCP servers + Dockerfile

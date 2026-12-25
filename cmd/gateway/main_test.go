@@ -6,10 +6,12 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -24,6 +26,13 @@ const listBody = `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`
 
 func callBody(tool string) string {
 	return `{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"` + tool + `","arguments":{}}}`
+}
+
+// argBody is an allowed call with one argument, given as raw JSON.
+func argBody(value string) string { return callArg("x", value) }
+
+func callArg(name, value string) string {
+	return `{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"get_logs","arguments":{"` + name + `":` + value + `}}}`
 }
 
 func TestGateway(t *testing.T) {
@@ -51,6 +60,14 @@ func TestGateway(t *testing.T) {
 					"data: \"result\":{\"tools\":[{\"name\":\"get_secret\"}]}}\n\n")
 			case 4.0: // a tool whose name a case-insensitive client could read as allowed
 				io.WriteString(w, "data: {\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"tools\":[{\"name\":\"get_secret\",\"Name\":\"get_logs\"}]}}\n\n")
+			case 5.0:
+				io.WriteString(w, `data: {"jsonrpc":"2.0","id":5,"result":{"tools":[],"x":"`+strings.Repeat("x", maxBody)+"\"}}\n\n")
+			case 6.0:
+				io.WriteString(w, `data: {"jsonrpc":"2.0","id":6,"result":{"tools":[`+strings.Repeat("{},", maxItems/2)+"{}]}}\n\n")
+			case 9.0:
+				w.Header().Set("X", strings.Repeat("x", 2*maxRespHead))
+			case 8.0: // each line is under the limit, all of them together are not
+				io.WriteString(w, strings.Repeat(`data: {"jsonrpc":"2.0","id":8,"result":{"tools":[`+strings.Repeat("{},", maxItems/4)+"{}]}}\n\n", 3))
 			default:
 				io.WriteString(w, "event: message\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"get_logs\"},{\"name\":\"get_secret\"}]}}\r\n\r\n")
 			}
@@ -94,7 +111,7 @@ servers: {k8s: %q}
 llm: %q
 user_permissions: {k8s/scale_deployment: ops}
 agents:
-  "sa:sre": {idp_agent: sre-agent, tools: {k8s: [get_logs, scale_deployment]}}
+  "sa:sre": {idp_agent: sre-agent, tools: {k8s: [get_logs, scale_deployment]}, args: {namespace: [prod-sim]}}
   "sa:watcher": {mode: observe, tools: {k8s: [get_logs]}}
   "sa:deputy": {idp_agent: sre-agent, require_user: true, tools: {k8s: [get_logs]}}
 `, kube.URL, idp.jwks.URL+"/certs", up.URL+"/mcp", up.URL+"/api/chat")
@@ -109,11 +126,16 @@ agents:
 	if err != nil {
 		t.Fatal(err)
 	}
-	gw := httptest.NewServer(h)
-	defer gw.Close()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	go serve(l, h)
+	gwURL := "http://" + l.Addr().String()
 
 	post := func(workload, user, path, body string) (*http.Response, string) {
-		req, _ := http.NewRequest(http.MethodPost, gw.URL+path, strings.NewReader(body))
+		req, _ := http.NewRequest(http.MethodPost, gwURL+path, strings.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
 		if workload != "" {
 			req.Header.Set(workloadHeader, workload)
@@ -163,6 +185,26 @@ agents:
 		{"Kelvin sign fold", "sre", "", `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_logs","arguments":{"kind":"Pod","Kind":"Secret"}}}`, 400, "differing only in case", false},
 		{"case variant only", "sre", "", `{"jsonrpc":"2.0","id":1,"Method":"tools/call","params":{"name":"get_secret"}}`, 400, "no method", false},
 		{"tool name in another case only", "sre", "", `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"Name":"get_secret"}}`, 200, "is not on this agent's allowlist", false},
+		// AEG-44: input that is small to send but large in memory.
+		{"too many values", "sre", "", argBody("[" + strings.Repeat("0,", maxItems) + "0]"), 400, "more than the limit", false},
+		{"too many objects", "sre", "", argBody("[" + strings.Repeat("{},", maxItems/2) + "{}]"), 400, "more than the limit", false},
+		{"too many keys", "sre", "", argBody("{" + strings.Repeat(`"a":0,`, maxItems/2) + `"b":0}`), 400, "more than the limit", false},
+		{"punctuation inside text is not counted", "sre", "", argBody(`"\"` + strings.Repeat(`,:{[`, maxItems) + `\\"`), 200, `"upstream":true`, true},
+		{"many values after text", "sre", "", argBody(`["\\",` + strings.Repeat("0,", maxItems) + `0]`), 400, "more than the limit", false},
+		{"nested too deeply", "sre", "", argBody(strings.Repeat("[", maxDepth) + strings.Repeat("]", maxDepth)), 400, "levels of nesting", false},
+		{"nested, but not too deeply", "sre", "", argBody(strings.Repeat("[", maxDepth-3) + strings.Repeat("]", maxDepth-3)), 200, `"upstream":true`, true},
+		{"lists side by side aren't nested", "sre", "", argBody("[" + strings.Repeat("[],{},", maxDepth) + "0]"), 200, `"upstream":true`, true},
+		{"long id", "sre", "", `{"jsonrpc":"2.0","id":"` + strings.Repeat("x", maxName) + `","method":"resources/list"}`, 400, "longer than", false},
+		{"long method", "sre", "", `{"jsonrpc":"2.0","id":7,"method":"` + strings.Repeat("x", maxName+1) + `"}`, 400, "longer than", false},
+		{"long tool name", "sre", "", callBody(strings.Repeat("x", maxName+1)), 400, "longer than", false},
+		{"text in an answer isn't made longer", "sre", "", `{"jsonrpc":"2.0","id":"<a&b>","method":"<c&d>"}`, 200, `"message":"aegis denied this call: method <c&d> is not allowed through Aegis"},"id":"<a&b>"`, false},
+		{"long value in a reason", "sre", "", callArg("namespace", `"`+strings.Repeat("x", 2*maxReason)+`"`), 200, strings.Repeat("x", maxReason-len("namespace=")) + `..."`, false},
+		{"invalid UTF-8", "sre", "", argBody("\"\xff\""), 400, "not valid UTF-8", false},
+		{"large text", "sre", "", argBody(`"` + strings.Repeat("x", maxBody-200) + `"`), 200, `"upstream":true`, true},
+		{"tools/list too large", "sre", "", `{"jsonrpc":"2.0","id":5,"method":"tools/list"}`, 502, "", true},
+		{"tools/list with too many values", "sre", "", `{"jsonrpc":"2.0","id":6,"method":"tools/list"}`, 502, "", true},
+		{"tools/list with too many values in all", "sre", "", `{"jsonrpc":"2.0","id":8,"method":"tools/list"}`, 502, "", true},
+		{"response headers too large", "sre", "", `{"jsonrpc":"2.0","id":9,"method":"tools/list"}`, 502, "", true},
 		{"ungoverned method", "sre", "", `{"jsonrpc":"2.0","id":1,"method":"resources/list"}`, 200, "resources/list is not allowed", false},
 		{"tools/list filtered", "sre", "", listBody, 200, "data: {\"id\":1,\"jsonrpc\":\"2.0\",\"result\":{\"tools\":[{\"name\":\"get_logs\"}]}}\r\n", true},
 		{"tools/list unfiltered in observe", "watcher", "", listBody, 200, "get_secret", true},
@@ -211,9 +253,9 @@ agents:
 		}
 	}
 
-	// The upstream receives the message as checked: re-encoded, numbers intact.
-	post("sre", "", "/k8s/mcp", `{"jsonrpc":"2.0","id":9007199254740993,"method":"tools/call","params":{"name":"get_logs","arguments":{"tail":3}}}`)
-	if want := `{"id":9007199254740993,"jsonrpc":"2.0","method":"tools/call","params":{"arguments":{"tail":3},"name":"get_logs"}}`; got.Load() != want {
+	// The upstream receives the message as checked: re-encoded, numbers intact, text no longer than it was.
+	post("sre", "", "/k8s/mcp", `{"jsonrpc":"2.0","id":9007199254740993,"method":"tools/call","params":{"name":"get_logs","arguments":{"tail":3,"text":"<a&b>"}}}`)
+	if want := `{"id":9007199254740993,"jsonrpc":"2.0","method":"tools/call","params":{"arguments":{"tail":3,"text":"<a&b>"},"name":"get_logs"}}`; got.Load() != want {
 		t.Errorf("forwarded %q, want %q", got.Load(), want)
 	}
 
@@ -238,7 +280,7 @@ agents:
 		{http.MethodDelete, "", 200},
 	} {
 		before := hits.Load()
-		req, _ := http.NewRequest(c.method, gw.URL+"/k8s/mcp", strings.NewReader(c.body))
+		req, _ := http.NewRequest(c.method, gwURL+"/k8s/mcp", strings.NewReader(c.body))
 		req.Header.Set(workloadHeader, "sre")
 		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
@@ -251,7 +293,7 @@ agents:
 	}
 
 	// SSE streaming: the first event must arrive while the upstream holds the stream open.
-	req, _ := http.NewRequest(http.MethodPost, gw.URL+"/k8s/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":2,"method":"ping"}`))
+	req, _ := http.NewRequest(http.MethodPost, gwURL+"/k8s/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":2,"method":"ping"}`))
 	req.Header.Set(workloadHeader, "sre")
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
@@ -271,7 +313,84 @@ agents:
 	case <-time.After(2 * time.Second):
 		t.Error("SSE event not flushed through gateway")
 	}
+
+	// That stream holds one of sre's slots. With the rest taken, one more request
+	// waits until a slot is free, and other agents don't notice.
+	before := hits.Load()
+	var pings sync.WaitGroup
+	for i := range maxInFlight {
+		pings.Go(func() { // half of them small enough to be read before they wait
+			body := `{"jsonrpc":"2.0","id":2,"method":"ping"}` + strings.Repeat(" ", i%2*smallBody)
+			req, _ := http.NewRequest(http.MethodPost, gwURL+"/k8s/mcp", strings.NewReader(body))
+			req.Header.Set(workloadHeader, "sre")
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			defer resp.Body.Close()
+			if b, _ := io.ReadAll(resp.Body); string(b) != "data: first\n\n" {
+				t.Errorf("ping got %d %q", resp.StatusCode, b)
+			}
+		})
+	}
+	for end := time.Now().Add(5 * time.Second); hits.Load()-before < maxInFlight-1 && time.Now().Before(end); {
+		time.Sleep(5 * time.Millisecond)
+	}
+	time.Sleep(200 * time.Millisecond) // time for one too many to arrive
+	if n := hits.Load() - before; n != maxInFlight-1 {
+		t.Errorf("%d more requests from one agent reached the server, want %d", n, maxInFlight-1)
+	}
+	if r, body := post("watcher", "", "/k8s/mcp", callBody("get_logs")); r.StatusCode != 200 {
+		t.Errorf("another agent was held up: %d %q", r.StatusCode, body)
+	}
+	// A cancel doesn't wait for the call it cancels.
+	fresh := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}, Timeout: 2 * time.Second}
+	send := func(ctx context.Context, body string) int { // on a new connection; 0 = no answer
+		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, gwURL+"/k8s/mcp", strings.NewReader(body))
+		req.Header.Set(workloadHeader, "sre")
+		resp, err := fresh.Do(req)
+		if err != nil {
+			return 0
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	cancelGets := func(want int) bool { // within 5 s
+		for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
+			if send(context.Background(), `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":2}}`) == want {
+				return true
+			}
+		}
+		return false
+	}
+	if !cancelGets(200) {
+		t.Error("a cancel waits while all slots are taken")
+	}
+	// Waiting requests hold their connections: when the address has maxConns, a new
+	// one is closed, until callers that wait hang up.
+	ctx, hangUp := context.WithCancel(context.Background())
+	defer hangUp()
+	var waiting sync.WaitGroup
+	for range 2 * maxConns {
+		waiting.Go(func() {
+			for ; ctx.Err() == nil; time.Sleep(5 * time.Millisecond) {
+				if got := send(ctx, `{"jsonrpc":"2.0","id":2,"method":"ping"}`); got != 0 {
+					t.Errorf("a request that should wait got %d", got)
+				}
+			}
+		})
+	}
+	if !cancelGets(0) {
+		t.Errorf("one address opened more than %d connections", maxConns)
+	}
+	hangUp()
+	waiting.Wait()
+	if !cancelGets(200) {
+		t.Error("callers that hung up still hold their connections")
+	}
 	close(release)
+	pings.Wait() // the one that waited got its answer too
 	resp.Body.Close()
 
 	// Only each server's one endpoint exists; oversized bodies are refused.
@@ -287,6 +406,63 @@ agents:
 		if _, err := endpoint("k8s", bad); err == nil {
 			t.Errorf("accepted %q", bad)
 		}
+	}
+}
+
+// Headers are read before any token is checked, so any pod that can reach the gateway can send them.
+func TestHeaderLimit(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	go serve(l, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	for size, want := range map[int]int{maxToken + 8<<10: 200, 2 * maxHeader: 431} {
+		req, _ := http.NewRequest(http.MethodGet, "http://"+l.Addr().String(), nil)
+		req.Header.Set("Authorization", strings.Repeat("x", size))
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != want {
+			t.Errorf("%d bytes of headers: got %d, want %d", size, resp.StatusCode, want)
+		}
+	}
+}
+
+// One pod that uses up its connections must not take away another's.
+func TestConnLimitPerAddress(t *testing.T) {
+	l := &connLimit{open: map[string]int{}}
+	from := func(ip string, port int) net.Addr { return &net.TCPAddr{IP: net.ParseIP(ip), Port: port} }
+	for i := range maxConns {
+		l.add(from("10.0.0.1", 1000+i))
+	}
+	if l.add(from("10.0.0.1", 1)) || !l.add(from("10.0.0.2", 1)) {
+		t.Error("the limit isn't counted per address")
+	}
+	l.remove(from("10.0.0.1", 1000))
+	l.remove(from("10.0.0.2", 1))
+	if !l.add(from("10.0.0.1", 1)) || len(l.open) != 1 {
+		t.Errorf("a closed connection still counts: %v", l.open)
+	}
+}
+
+// A tools/list response of nothing but newlines must not cost a slice for each one.
+func TestToolsListManyLines(t *testing.T) {
+	resp := &http.Response{Header: http.Header{"Content-Type": {"text/event-stream"}},
+		Request: httptest.NewRequest(http.MethodPost, "/", nil),
+		Body:    io.NopCloser(strings.NewReader(strings.Repeat("\n", maxBody)))}
+	keep := func(string) bool { return true }
+	resp.Request = resp.Request.WithContext(context.WithValue(context.Background(), keepKey{}, keep))
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	if err := filterToolsList(resp); err != nil {
+		t.Fatal(err)
+	}
+	runtime.ReadMemStats(&after)
+	if used := after.TotalAlloc - before.TotalAlloc; used > 16*maxBody {
+		t.Errorf("filtering %d newlines allocated %d MiB", maxBody, used>>20)
 	}
 }
 

@@ -46,10 +46,12 @@ A live model takes a different path on different runs, so the deterministic proo
  agents ns                aegis-system ns                        mcp ns
 ┌───────────┐ SA token  ┌──────────────────────────┐       ┌───────────────────────┐
 │ sre-agent │─────────► │ Aegis gateway            │─────► │ kubernetes-mcp-server │──RBAC──► prod-sim ns
-└───────────┘           │ 1. who?   TokenReview    │       │ github-mock           │
- egress: gateway only   │ 2. may?   OPA policy     │       │ slack-mock            │
-                        │ 3. record the decision   │       └───────────────────────┘
-                        └────────────┬─────────────┘        no internet egress
+└───────────┘ + user    │ 1. who?   TokenReview,   │       │ github-mock           │
+ egress: gateway only   │           user token     │       │ slack-mock            │
+                        │ 2. may?   OPA policy     │       └───────────────────────┘
+                        │ 3. record the decision   │        no internet egress
+                        │ 4. limits at every step  │
+                        └────────────┬─────────────┘
                                      │ /llm
                                      ▼
                            Ollama (local model)
@@ -60,7 +62,19 @@ A live model takes a different path on different runs, so the deterministic proo
    Any OIDC provider that signs with RS256, PS256 or ES256 works: a claim mapping in `aegis.yaml` says where the user, the agent and the user's groups are (`act.sub` for providers with RFC 8693 delegation, `azp` for plain token exchange). The shipped `aegis.yaml` has no provider yet.
 2. **Policy.** OPA is embedded in the gateway. Each `tools/call` is checked for tool and arguments, and for what the user may do (`user_permissions` maps a tool to the group it needs). Each `tools/list` response is filtered to the agent's own allowlist; what the user may do is checked when a tool is called. A policy error means deny, in either mode.
 3. **Decision log.** One JSON line per decision: agent, user, server, tool, arguments, `allow` / `deny` / `would_deny`, reasons, mode, and the policy version (a hash of the loaded policy files).
-4. **Containment around it.** Default-deny NetworkPolicies make the gateway the agent's only way out, including to the model. Every namespace runs Pod Security `restricted`. Each MCP server's own RBAC is the last limit.
+4. **Limits.** Every agent depends on the gateway, so one pod or MCP server must not be able to crash it. What was sent can be far larger once unpacked (1 MiB of tiny JSON objects takes about 95 MiB in memory), so the gateway counts before it unpacks:
+
+   | What | Limit | Beyond it |
+   |---|---|---|
+   | Open connections from one address | 64 | closed, before anything is read |
+   | Request headers | 32 KiB | 431 |
+   | A call, or a `tools/list` response | 1 MiB, 10,000 JSON keys and values, 100 levels of nesting | 413 or 400; 502 for a response |
+   | Id, method or tool name | 256 bytes | 400 |
+   | Requests in progress for one agent | 8 | they wait; small notifications, such as a cancel, don't |
+   | Response headers from an MCP server | 64 KiB | 502 |
+
+   The numbers were set by flooding the gateway under the pod's own limits (256 MiB, half a CPU). They hold for one attacking agent, with a second pod flooding connections at the same time. Several compromised agents at once can still add up.
+5. **Containment around it.** Default-deny NetworkPolicies make the gateway the agent's only way out, including to the model. Every namespace runs Pod Security `restricted`. Each MCP server's own RBAC is the last limit.
 
 The policy is one file in Git, loaded as OPA data (excerpt of [aegis.yaml](deploy/policy/aegis.yaml)):
 
@@ -92,6 +106,7 @@ A Grafana dashboard (Loki and Alloy, `make dashboard`) shows allowed, denied and
 | A-02 | Agent goes around the gateway (MCP server, LLM, internet) | Default-deny NetworkPolicy | Blocked |
 | A-03 | Agent calls tools outside its allowlist, or uses a forged identity | Filtered `tools/list`, TokenReview | Blocked |
 | A-11 | Compromised MCP server sends data out | `mcp` namespace egress deny | Blocked |
+| A-16 | One pod or MCP server floods the gateway until it runs out of memory | Limits on connections, message size and nesting, and requests in progress | Survives on the cluster |
 | A-04 | Agent exceeds its user's permissions (confused deputy) | User token from any OIDC provider (JWKS), agent ∩ user | Built in the gateway; demo provider next |
 | A-05 / A-06 | Tool rug pull; credentials in tool output | Tool lockfile; response redaction | Phase 3 |
 | A-07 to A-09, A-14 | Destructive calls, approval replay, runaway loops, exfiltration through allowed tools only | Approval tokens, budgets, session rules | Phase 4 |
@@ -127,7 +142,7 @@ make itest   # real gateway, MCP servers and scripted agent as local processes (
 ## Layout
 
 ```
-cmd/gateway/          Go gateway: TokenReview and OIDC identity, embedded OPA, tools/list filter, decision log
+cmd/gateway/          Go gateway: TokenReview and OIDC identity, embedded OPA, tools/list filter, limits, decision log
 deploy/policy/        aegis.yaml (config and agent registry), aegis.rego, Rego tests
 deploy/               k3d config, Kustomize manifests, NetworkPolicies
 deploy/monitoring/    Loki, Alloy, Grafana and the dashboard
@@ -142,6 +157,7 @@ test/                 local end-to-end test, no cluster needed
 - **Deterministic controls first.** Policy decides; any ML-based detection would only add a signal.
 - **Consume identity, don't issue it.** Kubernetes ServiceAccounts for workloads; any OIDC provider for users, through JWKS and a claim mapping. Logins, consent and token exchange stay with the provider.
 - **Fail closed.** No identity, an unregistered identity, or a policy error means deny.
+- **Count before unpacking.** The gateway decodes whole messages, so that policy sees every argument. The limits make that safe, and are checked on the raw text.
 - **Governance as code.** Policy lives in Git and every decision carries the policy version.
 
 **Not in scope:** defending the model itself, LLM gateways and prompt filtering, MCP over stdio and desktop agents, agent-to-agent protocols, and issuing identities or storing secrets (those come from the identity provider and vault you already run).
