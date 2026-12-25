@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"slices"
+	"strings"
 
 	"github.com/open-policy-agent/opa/v1/rego"
 )
@@ -58,7 +59,11 @@ func (p *policy) check(ctx context.Context, in map[string]any) ([]string, error)
 	}
 	reasons := make([]string, 0, len(set))
 	for _, r := range set {
-		reasons = append(reasons, fmt.Sprint(r))
+		reason := fmt.Sprint(r)
+		if len(reason) > maxReason { // it may repeat an argument
+			reason = strings.ToValidUTF8(reason[:maxReason], "") + "..."
+		}
+		reasons = append(reasons, reason)
 	}
 	slices.Sort(reasons)
 	return reasons, nil

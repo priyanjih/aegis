@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
@@ -26,14 +27,28 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/open-policy-agent/opa/v1/util"
 )
 
-// maxBody caps request bodies. MCP requests are small JSON-RPC messages; the
-// gateway buffers each one to inspect it, so it must not accept unbounded input.
-const maxBody = 1 << 20
+// The gateway holds each message in memory to inspect it, so these limit what one
+// pod or MCP server can make it hold. They work together: they were set by flooding
+// a gateway that has the memory limit and GOMEMLIMIT of deploy/gateway.yaml.
+const (
+	maxBody     = 1 << 20  // bytes in a request, or in a tools/list response
+	maxItems    = 10_000   // JSON keys and values in one message; a normal call has about 20
+	maxDepth    = 100      // levels of nesting in one message
+	maxName     = 256      // bytes in an id, a method or a tool name, which answers and logs repeat
+	maxReason   = 1 << 10  // bytes in one reason for a denial
+	maxInFlight = 8        // MCP POST requests per agent at a time; more wait their turn
+	smallBody   = 1 << 10  // bytes in a request that is read before it waits
+	maxHeader   = 32 << 10 // bytes of request headers; a user token may take maxToken of it
+	maxConns    = 64       // open connections from one address; more are closed at once
+	maxRespHead = 64 << 10 // bytes of response headers from an upstream
+)
 
 // workloadHeader carries the agent pod's ServiceAccount token. Authorization is
 // left for the user's token from the identity provider, where MCP clients put it.
@@ -60,10 +75,74 @@ func main() {
 		log.Error("startup failed", "err", err)
 		os.Exit(1)
 	}
-	// No WriteTimeout: MCP responses can be long-lived SSE streams.
-	srv := &http.Server{Addr: cmp.Or(os.Getenv("AEGIS_ADDR"), ":8080"), Handler: h, ReadHeaderTimeout: 10 * time.Second}
-	log.Error("server stopped", "err", srv.ListenAndServe())
+	l, err := net.Listen("tcp", cmp.Or(os.Getenv("AEGIS_ADDR"), ":8080"))
+	if err == nil {
+		err = serve(l, h)
+	}
+	log.Error("server stopped", "err", err)
 	os.Exit(1)
+}
+
+func serve(l net.Listener, h http.Handler) error {
+	// No WriteTimeout: MCP responses can be long-lived SSE streams.
+	srv := &http.Server{Handler: h, ReadHeaderTimeout: 10 * time.Second, MaxHeaderBytes: maxHeader}
+	return srv.Serve(&connLimit{Listener: l, open: map[string]int{}})
+}
+
+// connLimit closes a connection from an address that already has maxConns open.
+// Each one costs memory before any token is read: thousands of tiny headers take
+// about 700 KiB, and Go keeps a refused request's connection for another half second.
+// ponytail: counted per address, so agents behind one proxy share the limit. Count
+// per agent as well if a proxy is ever put in front.
+type connLimit struct {
+	net.Listener
+	mu   sync.Mutex
+	open map[string]int
+}
+
+func (l *connLimit) Accept() (net.Conn, error) {
+	for {
+		c, err := l.Listener.Accept()
+		if err != nil {
+			return nil, err
+		}
+		if !l.add(c.RemoteAddr()) {
+			c.Close()
+			continue
+		}
+		return &limitedConn{c.(*net.TCPConn), sync.OnceFunc(func() { l.remove(c.RemoteAddr()) })}, nil
+	}
+}
+
+func (l *connLimit) add(from net.Addr) bool {
+	ip := from.(*net.TCPAddr).IP.String()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.open[ip] >= maxConns {
+		return false
+	}
+	l.open[ip]++
+	return true
+}
+
+func (l *connLimit) remove(from net.Addr) {
+	ip := from.(*net.TCPAddr).IP.String()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.open[ip]--; l.open[ip] == 0 {
+		delete(l.open, ip)
+	}
+}
+
+// limitedConn embeds the TCP type, not net.Conn, because net/http looks for its CloseWrite.
+type limitedConn struct {
+	*net.TCPConn
+	closed func()
+}
+
+func (c *limitedConn) Close() error {
+	defer c.closed()
+	return c.TCPConn.Close()
 }
 
 // setup loads aegis.yaml and the .rego files next to it (tests excluded).
@@ -106,8 +185,9 @@ type gateway struct {
 	ids      *tokenReviewer
 	users    *oidc
 	pol      *policy
-	modes    map[string]string // registered agent -> enforce | observe
-	idpAgent map[string]string // registered agent -> its identity at the provider
+	modes    map[string]string        // registered agent -> enforce | observe
+	idpAgent map[string]string        // registered agent -> its identity at the provider
+	slots    map[string]chan struct{} // registered agent -> its MCP requests in flight
 	log      *slog.Logger
 }
 
@@ -116,13 +196,14 @@ func newHandler(cfg *config, ids *tokenReviewer, pol *policy, log *slog.Logger) 
 	if err != nil {
 		return nil, err
 	}
-	g := &gateway{ids: ids, users: users, pol: pol, modes: map[string]string{}, idpAgent: map[string]string{}, log: log}
+	g := &gateway{ids: ids, users: users, pol: pol, modes: map[string]string{}, idpAgent: map[string]string{}, slots: map[string]chan struct{}{}, log: log}
 	for agent, a := range cfg.Agents {
 		mode := cmp.Or(a.Mode, "enforce")
 		if mode != "enforce" && mode != "observe" {
 			return nil, fmt.Errorf("agent %s: mode %q, want enforce or observe", agent, a.Mode)
 		}
 		g.modes[agent], g.idpAgent[agent] = mode, a.IdpAgent
+		g.slots[agent] = make(chan struct{}, maxInFlight)
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, "ok") })
@@ -160,7 +241,10 @@ func endpoint(name, raw string) (*url.URL, error) {
 }
 
 func proxyTo(target *url.URL, modify func(*http.Response) error) *httputil.ReverseProxy {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.MaxResponseHeaderBytes = maxRespHead // Go's default of 10 MB takes far more once parsed
 	return &httputil.ReverseProxy{
+		Transport: transport,
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(target)
 			pr.Out.URL.Path, pr.Out.URL.RawPath = target.Path, "" // the endpoint itself, not target+request path
@@ -195,7 +279,7 @@ func parseRPC(body []byte) (rpcReq, error) {
 		return rpcReq{}, errors.New("no method")
 	}
 	if id, ok := msg["id"]; ok {
-		req.id, _ = json.Marshal(id)
+		req.id, _ = encodeJSON(id)
 	}
 	if req.method == "tools/call" {
 		params, _ := msg["params"].(map[string]any)
@@ -205,15 +289,66 @@ func parseRPC(body []byte) (rpcReq, error) {
 			return rpcReq{}, errors.New("arguments is not an object")
 		}
 	}
-	req.forward, err = json.Marshal(msg)
+	if max(len(req.id), len(req.method), len(req.tool)) > maxName {
+		return rpcReq{}, fmt.Errorf("the id, method or tool name is longer than %d bytes", maxName)
+	}
+	req.forward, err = encodeJSON(msg)
 	return req, err
 }
 
-// decodeObject decodes one JSON object, refusing trailing data and any object
+// encodeJSON is json.Marshal without HTML escaping, which would make each <, >
+// and & six bytes long.
+func encodeJSON(v any) ([]byte, error) {
+	var b bytes.Buffer
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	err := enc.Encode(v)
+	return bytes.TrimSuffix(b.Bytes(), []byte("\n")), err
+}
+
+// measure counts the keys and values in JSON text, and its levels of nesting,
+// without decoding it. In memory, 1 MiB of tiny objects takes about 95 MiB and
+// 1 MiB of text about 1 MiB, so the size alone doesn't say what decoding will cost.
+// Text that isn't valid JSON may be miscounted, but the decoder refuses it before
+// building anything.
+func measure(b []byte) (items, depth int) {
+	inString, level := false, 0
+	for i := 0; i < len(b); i++ {
+		switch c := b[i]; {
+		case c == '\\':
+			i++ // only valid inside a string: skip the escaped character
+		case c == '"':
+			inString = !inString
+		case inString:
+		case c == ',' || c == ':':
+			items++
+		case c == '{' || c == '[':
+			items++
+			level++
+			depth = max(depth, level)
+		case c == '}' || c == ']':
+			level--
+		}
+	}
+	return items, depth
+}
+
+// decodeObject decodes one JSON object, refusing one that would take too much
+// memory (invalid UTF-8 triples in size when decoded), trailing data and any object
 // with two keys that differ only in case. Go's encoding/json matches keys
 // case-insensitively (last one wins) and Python's exactly, so such a pair lets
 // a checker and an MCP server read different values from the same message.
 func decodeObject(b []byte) (map[string]any, error) {
+	if !utf8.Valid(b) {
+		return nil, errors.New("not valid UTF-8")
+	}
+	items, depth := measure(b)
+	if items > maxItems {
+		return nil, fmt.Errorf("%d JSON keys and values, more than the limit of %d", items, maxItems)
+	}
+	if depth > maxDepth {
+		return nil, fmt.Errorf("%d levels of nesting, more than the limit of %d", depth, maxDepth)
+	}
 	dec := json.NewDecoder(bytes.NewReader(b))
 	dec.UseNumber() // re-encoding must not change numbers (ids, counts)
 	var msg map[string]any
@@ -335,6 +470,26 @@ func (g *gateway) mcp(server string, next http.Handler) http.Handler {
 			refuse(http.StatusMethodNotAllowed, "method "+r.Method+" is not allowed")
 			return
 		}
+		// A slot is held until the response ends: the message stays in memory for the log line.
+		// ponytail: waiting has no time limit, so an agent with maxInFlight stuck calls
+		// blocks itself (never others). Hanging up on a running call frees its slot. A
+		// large request that waits holds its connection even after its caller hangs up,
+		// because Go notices that only once the body is read; maxConns bounds those.
+		takeSlot := func() bool {
+			select {
+			case g.slots[agent] <- struct{}{}:
+				return true
+			case <-r.Context().Done():
+				return false
+			}
+		}
+		small := r.ContentLength >= 0 && r.ContentLength <= smallBody
+		if !small {
+			if !takeSlot() {
+				return
+			}
+			defer func() { <-g.slots[agent] }()
+		}
 		body, ok := readBody(w, r)
 		if !ok {
 			return
@@ -347,6 +502,13 @@ func (g *gateway) mcp(server string, next http.Handler) http.Handler {
 		if err != nil {
 			refuse(http.StatusBadRequest, "not a JSON-RPC request: "+err.Error())
 			return
+		}
+		// A small notification doesn't wait: it may be the one that cancels a running call.
+		if small && !strings.HasPrefix(msg.method, "notifications/") {
+			if !takeSlot() {
+				return
+			}
+			defer func() { <-g.slots[agent] }()
 		}
 		r.Body = io.NopCloser(bytes.NewReader(msg.forward))
 		r.ContentLength = int64(len(msg.forward))
@@ -431,9 +593,10 @@ func rpcError(w http.ResponseWriter, id json.RawMessage, message string) {
 		w.WriteHeader(http.StatusAccepted)
 		return
 	}
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": id,
+	answer, _ := encodeJSON(map[string]any{"jsonrpc": "2.0", "id": id,
 		"error": map[string]any{"code": -32001, "message": message}})
+	w.Header().Set("Content-Type", "application/json")
+	w.Write(answer)
 }
 
 func readBody(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
@@ -460,36 +623,39 @@ func filterToolsList(resp *http.Response) error {
 	if !ok {
 		return nil
 	}
-	const limit = 8 << 20
-	body, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
 	resp.Body.Close()
 	if err != nil {
 		return err
 	}
-	if len(body) > limit {
+	if len(body) > maxBody {
 		return errors.New("tools/list response too large")
 	}
 	if strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
 		// One JSON message per data line, as the MCP SDKs send. A message split
 		// over several data lines doesn't parse, so it fails closed.
-		lines := bytes.Split(body, []byte("\n"))
-		for i, line := range lines {
-			payload, cr := bytes.CutSuffix(line, []byte("\r"))
-			payload, data := bytes.CutPrefix(payload, []byte("data:"))
+		var out bytes.Buffer
+		total := 0                            // the item limit is for the whole response, not for each line
+		for line := range bytes.Lines(body) { // not bytes.Split: a slice per line costs 24 bytes for each newline
+			payload, data := bytes.CutPrefix(line, []byte("data:"))
 			if !data {
+				out.Write(line)
 				continue
 			}
-			out, err := filterTools(payload, keep)
+			event := bytes.TrimRight(payload, "\r\n")
+			items, _ := measure(event)
+			if total += items; total > maxItems {
+				return fmt.Errorf("tools/list events: more than %d JSON keys and values", maxItems)
+			}
+			filtered, err := filterTools(event, keep)
 			if err != nil {
 				return fmt.Errorf("tools/list event: %w", err)
 			}
-			out = append([]byte("data: "), out...)
-			if cr {
-				out = append(out, '\r')
-			}
-			lines[i] = out
+			out.WriteString("data: ")
+			out.Write(filtered)
+			out.Write(payload[len(event):]) // the line ending
 		}
-		body = bytes.Join(lines, []byte("\n"))
+		body = out.Bytes()
 	} else if body, err = filterTools(body, keep); err != nil {
 		return fmt.Errorf("tools/list response: %w", err)
 	}
@@ -521,7 +687,7 @@ func filterTools(payload []byte, keep func(string) bool) ([]byte, error) {
 		}
 		result["tools"] = kept
 	}
-	return json.Marshal(msg)
+	return encodeJSON(msg)
 }
 
 type statusRecorder struct {

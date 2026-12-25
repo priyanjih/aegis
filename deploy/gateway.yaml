@@ -39,6 +39,8 @@ spec:
           # Reads /etc/aegis/aegis.yaml (servers, identity, agent registry) and the .rego beside it.
           ports: [{containerPort: 8080}]
           securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+          # Go cleans up memory in time only if it knows the limit: about 70% of limits.memory, change both together.
+          env: [{name: GOMEMLIMIT, value: 180MiB}]
           resources: {requests: {cpu: 10m, memory: 32Mi}, limits: {cpu: 500m, memory: 256Mi}}
           volumeMounts: [{name: config, mountPath: /etc/aegis, readOnly: true}]
       volumes:
