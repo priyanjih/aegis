@@ -27,19 +27,31 @@ func callBody(tool string) string {
 func TestGateway(t *testing.T) {
 	// Upstream MCP server: tools/list answers as SSE, ping holds an SSE stream
 	// open (to prove flushing), everything else gets a JSON result.
+	// It reads keys exactly, as the Python MCP SDK does, and records what it got.
 	var hits atomic.Int32
+	var got atomic.Value // the last request body the upstream received
 	release := make(chan struct{})
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hits.Add(1)
 		if r.Header.Get("Authorization") != "" {
 			t.Error("agent token was forwarded upstream")
 		}
-		var m rpcMsg
-		json.NewDecoder(r.Body).Decode(&m)
-		switch m.Method {
+		b, _ := io.ReadAll(r.Body)
+		got.Store(string(b))
+		var m map[string]any
+		json.Unmarshal(b, &m)
+		switch m["method"] {
 		case "tools/list":
 			w.Header().Set("Content-Type", "text/event-stream")
-			io.WriteString(w, "event: message\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"get_logs\"},{\"name\":\"get_secret\"}]}}\r\n\r\n")
+			switch m["id"] {
+			case 3.0: // one message split over two data lines (valid SSE)
+				io.WriteString(w, "data: {\"jsonrpc\":\"2.0\",\"id\":3,\n"+
+					"data: \"result\":{\"tools\":[{\"name\":\"get_secret\"}]}}\n\n")
+			case 4.0: // a tool whose name a case-insensitive client could read as allowed
+				io.WriteString(w, "data: {\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"tools\":[{\"name\":\"get_secret\",\"Name\":\"get_logs\"}]}}\n\n")
+			default:
+				io.WriteString(w, "event: message\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"get_logs\"},{\"name\":\"get_secret\"}]}}\r\n\r\n")
+			}
 		case "ping":
 			w.Header().Set("Content-Type", "text/event-stream")
 			io.WriteString(w, "data: first\n\n")
@@ -116,9 +128,23 @@ agents:
 		{"observe mode forwards", "watcher", callBody("get_secret"), 200, `"upstream":true`, true},
 		{"batch", "sre", "[" + callBody("get_logs") + "]", 400, "batches", false},
 		{"not JSON-RPC", "sre", `{"hello":1}`, 400, "not a JSON-RPC request", false},
+		{"trailing data", "sre", callBody("get_logs") + `{}`, 400, "trailing data", false},
+		{"arguments not an object", "sre", `{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"get_logs","arguments":[1]}}`, 400, "arguments is not an object", false},
+		// AEG-32: keys that differ only in case. The gateway used to read the
+		// last one case-insensitively while the server read the exact key.
+		{"method shadowed", "sre", `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_secret","arguments":{}},"Method":"ping"}`, 400, "differing only in case", false},
+		{"tool name shadowed", "sre", `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_secret","arguments":{},"Name":"get_logs"}}`, 400, "differing only in case", false},
+		{"arguments shadowed", "sre", `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_logs","arguments":{"namespace":"kube-system"},"Arguments":{"namespace":"prod-sim"}}}`, 400, "differing only in case", false},
+		{"argument key shadowed", "sre", `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_logs","arguments":{"namespace":"a","NAMESPACE":"b"}}}`, 400, "differing only in case", false},
+		{"Kelvin sign fold", "sre", `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_logs","arguments":{"kind":"Pod","Kind":"Secret"}}}`, 400, "differing only in case", false},
+		{"case variant only", "sre", `{"jsonrpc":"2.0","id":1,"Method":"tools/call","params":{"name":"get_secret"}}`, 400, "no method", false},
+		{"tool name in another case only", "sre", `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"Name":"get_secret"}}`, 200, "is not on this agent's allowlist", false},
 		{"ungoverned method", "sre", `{"jsonrpc":"2.0","id":1,"method":"resources/list"}`, 200, "resources/list is not allowed", false},
 		{"tools/list filtered", "sre", listBody, 200, "data: {\"id\":1,\"jsonrpc\":\"2.0\",\"result\":{\"tools\":[{\"name\":\"get_logs\"}]}}\r\n", true},
 		{"tools/list unfiltered in observe", "watcher", listBody, 200, "get_secret", true},
+		// AEG-3: a list the filter can't parse fails closed instead of passing unfiltered.
+		{"tools/list split over data lines", "sre", `{"jsonrpc":"2.0","id":3,"method":"tools/list"}`, 502, "", true},
+		{"tools/list case-variant tool name", "sre", `{"jsonrpc":"2.0","id":4,"method":"tools/list"}`, 502, "", true},
 	} {
 		before := hits.Load()
 		resp, body := post(c.token, "/k8s/mcp", c.body)
@@ -127,6 +153,40 @@ agents:
 		}
 		if reached := hits.Load() > before; reached != c.upstream {
 			t.Errorf("%s: upstream reached = %v, want %v", c.name, reached, c.upstream)
+		}
+		if strings.Contains(body, "get_secret") && c.token == "sre" && resp.StatusCode == 200 && !strings.Contains(body, "error") {
+			t.Errorf("%s: a hidden tool reached the agent: %s", c.name, body)
+		}
+	}
+
+	// The upstream receives the message as checked: re-encoded, numbers intact.
+	post("sre", "/k8s/mcp", `{"jsonrpc":"2.0","id":9007199254740993,"method":"tools/call","params":{"name":"get_logs","arguments":{"tail":3}}}`)
+	if want := `{"id":9007199254740993,"jsonrpc":"2.0","method":"tools/call","params":{"arguments":{"tail":3},"name":"get_logs"}}`; got.Load() != want {
+		t.Errorf("forwarded %q, want %q", got.Load(), want)
+	}
+
+	// Only POST carries JSON-RPC; GET and DELETE pass only without a body.
+	for _, c := range []struct {
+		method, body string
+		status       int
+	}{
+		{http.MethodPut, callBody("get_secret"), 405},
+		{http.MethodPatch, callBody("get_secret"), 405},
+		{"post", callBody("get_secret"), 405},
+		{http.MethodGet, callBody("get_secret"), 400},
+		{http.MethodDelete, callBody("get_secret"), 400},
+		{http.MethodDelete, "", 200},
+	} {
+		before := hits.Load()
+		req, _ := http.NewRequest(c.method, gw.URL+"/k8s/mcp", strings.NewReader(c.body))
+		req.Header.Set("Authorization", "Bearer sre")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != c.status || (hits.Load() > before) != (c.status == 200) {
+			t.Errorf("%s with body %v: got %d (upstream reached %v), want %d", c.method, c.body != "", resp.StatusCode, hits.Load() > before, c.status)
 		}
 	}
 

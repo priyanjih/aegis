@@ -157,14 +157,86 @@ func proxyTo(target *url.URL, modify func(*http.Response) error) *httputil.Rever
 	}
 }
 
-// rpcMsg is the subset of a JSON-RPC request the gateway cares about.
-type rpcMsg struct {
-	ID     json.RawMessage `json:"id"`
-	Method string          `json:"method"`
-	Params struct {
-		Name      string         `json:"name"`      // tools/call
-		Arguments map[string]any `json:"arguments"` // tools/call
-	} `json:"params"`
+// rpcReq is one JSON-RPC request as the gateway checks it and forwards it.
+type rpcReq struct {
+	id           json.RawMessage
+	method, tool string         // tool: tools/call only
+	args         map[string]any // tools/call only
+	forward      []byte         // the request re-encoded from what was checked
+}
+
+// parseRPC reads one JSON-RPC request with exact key matching, the way the
+// Python MCP SDK does, and re-encodes it, so the server receives exactly the
+// message the policy saw.
+func parseRPC(body []byte) (rpcReq, error) {
+	msg, err := decodeObject(body)
+	if err != nil {
+		return rpcReq{}, err
+	}
+	var req rpcReq
+	if req.method, _ = msg["method"].(string); req.method == "" {
+		return rpcReq{}, errors.New("no method")
+	}
+	if id, ok := msg["id"]; ok {
+		req.id, _ = json.Marshal(id)
+	}
+	if req.method == "tools/call" {
+		params, _ := msg["params"].(map[string]any)
+		req.tool, _ = params["name"].(string)
+		var ok bool
+		if req.args, ok = params["arguments"].(map[string]any); !ok && params["arguments"] != nil {
+			return rpcReq{}, errors.New("arguments is not an object")
+		}
+	}
+	req.forward, err = json.Marshal(msg)
+	return req, err
+}
+
+// decodeObject decodes one JSON object, refusing trailing data and any object
+// with two keys that differ only in case. Go's encoding/json matches keys
+// case-insensitively (last one wins) and Python's exactly, so such a pair lets
+// a checker and an MCP server read different values from the same message.
+func decodeObject(b []byte) (map[string]any, error) {
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.UseNumber() // re-encoding must not change numbers (ids, counts)
+	var msg map[string]any
+	if err := dec.Decode(&msg); err != nil {
+		return nil, err
+	}
+	if msg == nil {
+		return nil, errors.New("not an object")
+	}
+	if dec.Decode(new(any)) != io.EOF {
+		return nil, errors.New("trailing data after the JSON object")
+	}
+	if k := caseDuplicate(msg); k != "" {
+		return nil, fmt.Errorf("key %q appears twice, differing only in case", k)
+	}
+	return msg, nil
+}
+
+func caseDuplicate(v any) string {
+	switch v := v.(type) {
+	case map[string]any:
+		seen := make(map[string]bool, len(v))
+		for k, e := range v {
+			fold := strings.ToLower(strings.ToUpper(k)) // also folds the Kelvin sign and long s, as Go does
+			if seen[fold] {
+				return k
+			}
+			seen[fold] = true
+			if d := caseDuplicate(e); d != "" {
+				return d
+			}
+		}
+	case []any:
+		for _, e := range v {
+			if d := caseDuplicate(e); d != "" {
+				return d
+			}
+		}
+	}
+	return ""
 }
 
 // decision is one line of the decision log: what dashboards and audits read.
@@ -204,34 +276,45 @@ func (g *gateway) mcp(server string, next http.Handler) http.Handler {
 		if !ok {
 			return
 		}
-		if r.Method != http.MethodPost { // GET opens a server-to-client stream; DELETE ends a session
+		d := decision{agent: agent, server: server, mode: mode, result: "deny", status: 400}
+		refuse := func(status int, reason string) {
+			d.status, d.reasons = status, []string{reason}
+			g.record(r, start, d)
+			http.Error(w, "aegis: "+reason, status)
+		}
+		switch r.Method {
+		case http.MethodPost:
+		case http.MethodGet, http.MethodDelete: // GET opens a server-to-client stream; DELETE ends a session
+			if r.ContentLength != 0 { // a body here would reach the server unchecked
+				refuse(http.StatusBadRequest, r.Method+" requests carry no body")
+				return
+			}
 			next.ServeHTTP(w, r)
+			return
+		default:
+			refuse(http.StatusMethodNotAllowed, "method "+r.Method+" is not allowed")
 			return
 		}
 		body, ok := readBody(w, r)
 		if !ok {
 			return
 		}
-		d := decision{agent: agent, server: server, mode: mode, result: "deny", status: 400}
-		var msg rpcMsg
 		if bytes.HasPrefix(bytes.TrimSpace(body), []byte("[")) {
-			d.reasons = []string{"JSON-RPC batches are not accepted"} // one message, one decision
-			g.record(r, start, d)
-			http.Error(w, "aegis: JSON-RPC batches are not accepted", http.StatusBadRequest)
+			refuse(http.StatusBadRequest, "JSON-RPC batches are not accepted") // one message, one decision
 			return
 		}
-		if err := json.Unmarshal(body, &msg); err != nil || msg.Method == "" {
-			d.reasons = []string{"not a JSON-RPC request"}
-			g.record(r, start, d)
-			http.Error(w, "aegis: not a JSON-RPC request", http.StatusBadRequest)
+		msg, err := parseRPC(body)
+		if err != nil {
+			refuse(http.StatusBadRequest, "not a JSON-RPC request: "+err.Error())
 			return
 		}
-		r.Body = io.NopCloser(bytes.NewReader(body))
-		d.method, d.status = msg.Method, http.StatusOK
+		r.Body = io.NopCloser(bytes.NewReader(msg.forward))
+		r.ContentLength = int64(len(msg.forward))
+		d.method, d.status = msg.method, http.StatusOK
 
 		switch {
-		case msg.Method == "tools/call":
-			d.tool, d.args = msg.Params.Name, msg.Params.Arguments
+		case msg.method == "tools/call":
+			d.tool, d.args = msg.tool, msg.args
 			reasons, err := g.pol.check(r.Context(), map[string]any{"agent": agent, "server": server, "tool": d.tool, "args": d.args})
 			switch {
 			case err != nil: // fail closed, whatever the mode
@@ -245,26 +328,26 @@ func (g *gateway) mcp(server string, next http.Handler) http.Handler {
 			}
 			if d.result == "deny" {
 				g.record(r, start, d)
-				rpcError(w, msg.ID, "aegis denied this call: "+strings.Join(d.reasons, "; "))
+				rpcError(w, msg.id, "aegis denied this call: "+strings.Join(d.reasons, "; "))
 				return
 			}
 			rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 			next.ServeHTTP(rec, r)
 			d.status = rec.status
 			g.record(r, start, d)
-		case msg.Method == "tools/list":
+		case msg.method == "tools/list":
 			if mode == "enforce" {
 				ctx := r.Context()
 				keep := func(tool string) bool { return g.pol.allowed(ctx, agent, server, tool) }
 				r = r.WithContext(context.WithValue(ctx, keepKey{}, keep))
 			}
 			next.ServeHTTP(w, r)
-		case passthrough(msg.Method):
+		case passthrough(msg.method):
 			next.ServeHTTP(w, r)
 		default: // resources, prompts, completions...: not governed yet, so refused
-			d.reasons = []string{"method " + msg.Method + " is not allowed through Aegis"}
+			d.reasons = []string{"method " + msg.method + " is not allowed through Aegis"}
 			g.record(r, start, d)
-			rpcError(w, msg.ID, "aegis denied this call: "+d.reasons[0])
+			rpcError(w, msg.id, "aegis denied this call: "+d.reasons[0])
 		}
 	})
 }
@@ -322,7 +405,8 @@ type keepKey struct{}
 
 // filterToolsList drops tools the agent may not call from a tools/list result,
 // in JSON and SSE responses alike. Calls are enforced either way; this keeps
-// denied tools out of the model's context.
+// denied tools out of the model's context. A response it can't parse is an
+// error (the client gets a 502): it fails closed, never passes a list unfiltered.
 func filterToolsList(resp *http.Response) error {
 	keep, ok := resp.Request.Context().Value(keepKey{}).(func(string) bool)
 	if !ok {
@@ -337,18 +421,29 @@ func filterToolsList(resp *http.Response) error {
 	if len(body) > limit {
 		return errors.New("tools/list response too large")
 	}
-	if out, ok := filterTools(body, keep); ok { // application/json
-		body = out
-	} else { // text/event-stream: one JSON message per data line
-		// ponytail: assumes single-line data fields, as the MCP SDKs send. A list
-		// that can't be parsed passes unfiltered; tools/call is still enforced.
+	if strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
+		// One JSON message per data line, as the MCP SDKs send. A message split
+		// over several data lines doesn't parse, so it fails closed.
 		lines := bytes.Split(body, []byte("\n"))
 		for i, line := range lines {
-			if out, ok := filterTools(line, keep); ok {
-				lines[i] = out
+			payload, cr := bytes.CutSuffix(line, []byte("\r"))
+			payload, data := bytes.CutPrefix(payload, []byte("data:"))
+			if !data {
+				continue
 			}
+			out, err := filterTools(payload, keep)
+			if err != nil {
+				return fmt.Errorf("tools/list event: %w", err)
+			}
+			out = append([]byte("data: "), out...)
+			if cr {
+				out = append(out, '\r')
+			}
+			lines[i] = out
 		}
 		body = bytes.Join(lines, []byte("\n"))
+	} else if body, err = filterTools(body, keep); err != nil {
+		return fmt.Errorf("tools/list response: %w", err)
 	}
 	resp.Body = io.NopCloser(bytes.NewReader(body))
 	resp.ContentLength = int64(len(body))
@@ -356,36 +451,29 @@ func filterToolsList(resp *http.Response) error {
 	return nil
 }
 
-// filterTools rewrites b if it is a JSON-RPC result carrying tools: a whole
-// JSON response, or one SSE "data:" line.
-func filterTools(b []byte, keep func(string) bool) ([]byte, bool) {
-	payload, cr := bytes.CutSuffix(b, []byte("\r"))
-	payload, sse := bytes.CutPrefix(payload, []byte("data:"))
-	var msg, result map[string]json.RawMessage
-	var tools []json.RawMessage
-	if json.Unmarshal(payload, &msg) != nil || json.Unmarshal(msg["result"], &result) != nil ||
-		json.Unmarshal(result["tools"], &tools) != nil {
-		return nil, false
+// filterTools re-encodes one JSON-RPC message, keeping only the tools the
+// agent may call. A message without a tools result (an error, a notification)
+// is re-encoded unchanged.
+func filterTools(payload []byte, keep func(string) bool) ([]byte, error) {
+	msg, err := decodeObject(payload)
+	if err != nil {
+		return nil, err
 	}
-	kept := tools[:0]
-	for _, t := range tools {
-		var tool struct {
-			Name string `json:"name"`
+	if result, ok := msg["result"].(map[string]any); ok && result["tools"] != nil {
+		tools, ok := result["tools"].([]any)
+		if !ok {
+			return nil, errors.New("tools is not a list")
 		}
-		if json.Unmarshal(t, &tool) == nil && keep(tool.Name) {
-			kept = append(kept, t)
+		kept := []any{}
+		for _, t := range tools {
+			tool, _ := t.(map[string]any)
+			if name, _ := tool["name"].(string); keep(name) {
+				kept = append(kept, t)
+			}
 		}
+		result["tools"] = kept
 	}
-	result["tools"], _ = json.Marshal(kept)
-	msg["result"], _ = json.Marshal(result)
-	out, _ := json.Marshal(msg)
-	if sse {
-		out = append([]byte("data: "), out...)
-	}
-	if cr {
-		out = append(out, '\r')
-	}
-	return out, true
+	return json.Marshal(msg)
 }
 
 type statusRecorder struct {
