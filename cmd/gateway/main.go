@@ -39,11 +39,11 @@ import (
 // a gateway that has the memory limit and GOMEMLIMIT of deploy/gateway.yaml.
 const (
 	maxBody     = 1 << 20  // bytes in a request, or in a tools/list response
-	maxItems    = 10_000   // JSON keys and values in one message; a normal call has about 20
+	maxItems    = 10_000   // JSON keys and values in a request or a tools/list response; a normal call has about 20
 	maxDepth    = 100      // levels of nesting in one message
 	maxName     = 256      // bytes in an id, a method or a tool name, which answers and logs repeat
 	maxReason   = 1 << 10  // bytes in one reason for a denial
-	maxInFlight = 8        // MCP POST requests per agent at a time; more wait their turn
+	maxInFlight = 8        // MCP requests per agent at a time, small notifications aside; more wait their turn
 	smallBody   = 1 << 10  // bytes in a request that is read before it waits
 	maxHeader   = 32 << 10 // bytes of request headers; a user token may take maxToken of it
 	maxConns    = 64       // open connections from one address; more are closed at once
@@ -84,8 +84,9 @@ func main() {
 }
 
 func serve(l net.Listener, h http.Handler) error {
-	// No WriteTimeout: MCP responses can be long-lived SSE streams.
-	srv := &http.Server{Handler: h, ReadHeaderTimeout: 10 * time.Second, MaxHeaderBytes: maxHeader}
+	// No WriteTimeout: MCP responses can be long-lived SSE streams. IdleTimeout is the
+	// time between requests, so it doesn't cut them; idle connections count towards maxConns.
+	srv := &http.Server{Handler: h, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute, MaxHeaderBytes: maxHeader}
 	return srv.Serve(&connLimit{Listener: l, open: map[string]int{}})
 }
 
@@ -252,6 +253,9 @@ func proxyTo(target *url.URL, modify func(*http.Response) error) *httputil.Rever
 			// Both tokens are for Aegis; upstreams never see them (and MCP forbids token passthrough).
 			pr.Out.Header.Del("Authorization")
 			pr.Out.Header.Del(workloadHeader)
+			// After a protocol upgrade the proxy copies bytes both ways, past the policy and the log.
+			pr.Out.Header.Del("Connection")
+			pr.Out.Header.Del("Upgrade")
 		},
 		FlushInterval:  -1, // flush every write: MCP responses may be SSE streams
 		ModifyResponse: modify,
@@ -362,7 +366,7 @@ func decodeObject(b []byte) (map[string]any, error) {
 		return nil, errors.New("trailing data after the JSON object")
 	}
 	if k := caseDuplicate(msg); k != "" {
-		return nil, fmt.Errorf("key %q appears twice, differing only in case", k)
+		return nil, fmt.Errorf("key %.100q appears twice, differing only in case", k)
 	}
 	return msg, nil
 }
@@ -472,7 +476,7 @@ func (g *gateway) mcp(server string, next http.Handler) http.Handler {
 		}
 		// A slot is held until the response ends: the message stays in memory for the log line.
 		// ponytail: waiting has no time limit, so an agent with maxInFlight stuck calls
-		// blocks itself (never others). Hanging up on a running call frees its slot. A
+		// blocks itself, in all pods that share its ServiceAccount (never other agents). Hanging up on a running call frees its slot. A
 		// large request that waits holds its connection even after its caller hangs up,
 		// because Go notices that only once the body is read; maxConns bounds those.
 		takeSlot := func() bool {
