@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -20,7 +21,7 @@ import (
 	"time"
 
 	"github.com/lestrrat-go/jwx/v3/jwa"
-	"github.com/open-policy-agent/opa/v1/tester"
+	"go.yaml.in/yaml/v3"
 )
 
 const listBody = `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`
@@ -110,11 +111,10 @@ func TestGateway(t *testing.T) {
        claims: {user: preferred_username, agent: azp, permissions: groups}}
 servers: {k8s: %q}
 llm: %q
-user_permissions: {k8s/scale_deployment: ops}
 agents:
-  "sa:sre": {idp_agent: sre-agent, tools: {k8s: [get_logs, scale_deployment]}, args: {namespace: [prod-sim]}}
-  "sa:watcher": {mode: observe, tools: {k8s: [get_logs]}}
-  "sa:deputy": {idp_agent: sre-agent, require_user: true, tools: {k8s: [get_logs]}}
+  sre: {identity: "sa:sre", idp_agent: sre-agent, tools: {k8s/get_logs: {optional: {namespace: [prod-sim], x: any, tail: any, text: any}}, k8s/scale_deployment: {user_group: ops}}}
+  watcher: {identity: "sa:watcher", mode: observe, tools: {k8s/get_logs: }}
+  deputy: {identity: "sa:deputy", idp_agent: sre-agent, require_user: true, tools: {k8s/get_logs: {}}}
 `, kube.URL, idp.jwks.URL+"/certs", up.URL+"/mcp", up.URL+"/api/chat")
 	rego, err := os.ReadFile("../../deploy/policy/aegis.rego")
 	if err != nil {
@@ -160,6 +160,10 @@ agents:
 	tok := func(over map[string]any) string { return idp.mint(t, idp.key, rs, "alice", []string{"ops"}, over) }
 
 	chat := tok(map[string]any{"azp": "chat-app"})
+	manyArgs := `"a0":0`
+	for i := 1; i < maxItems/2-10; i++ {
+		manyArgs += fmt.Sprintf(`,"a%d":0`, i)
+	}
 
 	for _, c := range []struct {
 		name, workload, user, body string
@@ -194,13 +198,14 @@ agents:
 		{"punctuation inside text is not counted", "sre", "", argBody(`"\"` + strings.Repeat(`,:{[`, maxItems) + `\\"`), 200, `"upstream":true`, true},
 		{"many values after text", "sre", "", argBody(`["\\",` + strings.Repeat("0,", maxItems) + `0]`), 400, "more than the limit", false},
 		{"nested too deeply", "sre", "", argBody(strings.Repeat("[", maxDepth) + strings.Repeat("]", maxDepth)), 400, "levels of nesting", false},
-		{"nested, but not too deeply", "sre", "", argBody(strings.Repeat("[", maxDepth-3) + strings.Repeat("]", maxDepth-3)), 200, `"upstream":true`, true},
-		{"lists side by side aren't nested", "sre", "", argBody("[" + strings.Repeat("[],{},", maxDepth) + "0]"), 200, `"upstream":true`, true},
+		{"nested, but not too deeply", "watcher", "", argBody(strings.Repeat("[", maxDepth-3) + strings.Repeat("]", maxDepth-3)), 200, `"upstream":true`, true},
+		{"lists side by side aren't nested", "watcher", "", argBody("[" + strings.Repeat("[],{},", maxDepth) + "0]"), 200, `"upstream":true`, true},
 		{"long id", "sre", "", `{"jsonrpc":"2.0","id":"` + strings.Repeat("x", maxName) + `","method":"resources/list"}`, 400, "longer than", false},
 		{"long method", "sre", "", `{"jsonrpc":"2.0","id":7,"method":"` + strings.Repeat("x", maxName+1) + `"}`, 400, "longer than", false},
 		{"long tool name", "sre", "", callBody(strings.Repeat("x", maxName+1)), 400, "longer than", false},
 		{"text in an answer isn't made longer", "sre", "", `{"jsonrpc":"2.0","id":"<a&b>","method":"<c&d>"}`, 200, `"message":"aegis denied this call: method <c&d> is not allowed through Aegis"},"id":"<a&b>"`, false},
 		{"long value in a reason", "sre", "", callArg("namespace", `"`+strings.Repeat("x", 2*maxReason)+`"`), 200, strings.Repeat("x", maxReason-len("namespace=")) + `..."`, false},
+		{"many unknown arguments give one short reason", "sre", "", `{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"get_logs","arguments":{` + manyArgs + `}}}`, 200, `"message":"aegis denied this call: the policy for k8s/get_logs has no argument a0, a1, a10, a100, a1000"`, false},
 		{"invalid UTF-8", "sre", "", argBody("\"\xff\""), 400, "not valid UTF-8", false},
 		{"large text", "sre", "", argBody(`"` + strings.Repeat("x", maxBody-200) + `"`), 200, `"upstream":true`, true},
 		{"tools/list too large", "sre", "", `{"jsonrpc":"2.0","id":5,"method":"tools/list"}`, 502, "", true},
@@ -501,25 +506,99 @@ func TestToolsListManyLines(t *testing.T) {
 	}
 }
 
-// TestRegoPolicies runs deploy/policy/*_test.rego against the real aegis.yaml (same as `opa test`).
-func TestRegoPolicies(t *testing.T) {
-	modules, store, err := tester.Load([]string{"../../deploy/policy"}, nil)
+// TestPolicy asks the shipped policy about every call in deploy/policy/aegis_test.yaml.
+func TestPolicy(t *testing.T) {
+	const dir = "../../deploy/policy/"
+	raw, err := os.ReadFile(dir + "aegis.yaml")
 	if err != nil {
 		t.Fatal(err)
 	}
-	results, err := tester.NewRunner().SetStore(store).Run(context.Background(), modules)
+	if _, err := parseConfig(raw); err != nil {
+		t.Fatal(err)
+	}
+	pol, err := loadPolicy(context.Background(), []string{dir + "aegis.yaml", dir + "aegis.rego"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	n := 0
-	for r := range results {
-		n++
-		if r.Fail || r.Error != nil {
-			t.Errorf("%s: fail=%v err=%v", r.Name, r.Fail, r.Error)
+	f, err := os.Open(dir + "aegis_test.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	var cases []struct {
+		Agent, Call, Expect, Reason string
+		Args                        map[string]any
+		Groups                      []string
+	}
+	dec := yaml.NewDecoder(f)
+	dec.KnownFields(true)
+	if err := dec.Decode(&cases); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range cases {
+		server, tool, _ := strings.Cut(c.Call, "/")
+		in := map[string]any{"agent": cmp.Or(c.Agent, "sre-agent"), "server": server, "tool": tool, "args": c.Args}
+		if c.Groups != nil {
+			in["user"] = &user{ID: "test", Permissions: c.Groups}
+		}
+		reasons, err := pol.check(context.Background(), in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		why := strings.Join(reasons, "; ")
+		switch {
+		case c.Expect == "allow" && len(reasons) == 0:
+		case c.Expect == "deny" && c.Reason != "" && strings.Contains(why, c.Reason):
+		default:
+			t.Errorf("%s %v: want %s %s, got reasons [%s]", c.Call, c.Args, c.Expect, c.Reason, why)
 		}
 	}
-	if n == 0 {
-		t.Fatal("no Rego tests ran")
+	if len(cases) == 0 {
+		t.Fatal("no policy tests ran")
+	}
+}
+
+// TestConfigMistakes: a mistake in aegis.yaml stops the gateway and says where it is.
+func TestConfigMistakes(t *testing.T) {
+	const good = `servers: {k8s: "http://k8s/mcp"}
+agents:
+  sre:
+    identity: sa:sre
+    tools:
+      k8s/scale:
+        args: {namespace: [prod-sim, 7], replicas: {min: 1, max: 5}, name: any}
+`
+	if _, err := parseConfig([]byte(good)); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct{ old, new, want string }{
+		{"args:", "arg:", "line 7: field arg not found"},
+		{"identity:", "identiy:", "line 4: field identiy not found"},
+		{"servers:", "user_permissions: {}\nservers:", "line 1: field user_permissions not found"},
+		{"max: 5", "mx: 5", "line 7: agent sre, k8s/scale: replicas must be"},
+		{"max: 5", "max: 5, mx: 6", "replicas must be"},
+		{"max: 5", `max: "5"`, "replicas must be"},
+		{"min: 1", "min: ", "replicas must be"}, // policy would read an empty minimum as none
+		{"min: 1", "min: 6", "replicas must be"},
+		{"{min: 1, max: 5}", "", "replicas must be"},
+		{"{min: 1, max: 5}", "3", "replicas must be"},
+		{"[prod-sim, 7]", "[prod-sim, null]", "namespace must be"},
+		{"[prod-sim, 7]", "[[prod-sim]]", "namespace must be"},
+		{"name: any}", "name: any}\n        optional: {name: any}", "name is under both args and optional"},
+		{"name: any}", "name: any, name: any}", "already defined"},
+		{"k8s/scale", "k8/scale", `tool "k8/scale": want <server>/<tool>`},
+		{"agents:", "---\nagents:", "more than one YAML document"},
+		{"identity: sa:sre", "mode: enforce", `identity "" is empty or used twice`},
+		{"agents:", "agents:\n  copy: {identity: sa:sre}", `identity "sa:sre" is empty or used twice`},
+		{"servers: {k8s:", `servers: {k8s/x: "http://x/mcp", k8s:`, `server name "k8s/x" contains a slash`},
+	} {
+		if strings.Count(good, c.old) != 1 {
+			t.Fatalf("%q must occur once", c.old)
+		}
+		_, err := parseConfig([]byte(strings.Replace(good, c.old, c.new, 1)))
+		if err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%q -> %q: got %v, want %q", c.old, c.new, err, c.want)
+		}
 	}
 }
 

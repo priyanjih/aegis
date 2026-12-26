@@ -17,18 +17,44 @@ servers:
 llm: http://host.k3d.internal:11434/api/chat
 
 # Agent registry. An authenticated identity that isn't listed here is refused.
+#
+# What isn't written here is denied: a tool, an argument, a value. Each tool lists
+# its arguments, under args (every call must send them) or optional (it may). A rule is
+#   [a, b]            one of these values
+#   {min: 1, max: 5}  a number in this range
+#   any               any single value, but no list or object
+# user_group on a tool: the group or role that the user must be in as well.
 agents:
-  "system:serviceaccount:agents:sre-agent":
+  sre-agent:
+    identity: system:serviceaccount:agents:sre-agent # the ServiceAccount its pods run as
     mode: enforce # observe = log what would be denied, allow it anyway
-    tools: # per server; anything else is denied and hidden from tools/list
-      github: [list_issues, get_issue]
-      k8s: [list_pods, get_logs, scale_deployment]
-      slack: [post_message]
-      kube: [pods_list_in_namespace, pods_log, resources_get] # resources_get reads any kind: see args.kind
-    args: # allowed values for these argument names, on any tool
-      repo: [acme/payments]
-      namespace: [prod-sim]
-      channel: ["#sre-oncall"]
-      kind: [Pod, Deployment] # an allowlist, so Secret, secret and secrets are all refused
-    require: # arguments every call to that server must carry
-      kube: [namespace] # optional on kube's tools; left out, the server picks its own default
+    tools: # <server>/<tool>; the rest is also hidden from tools/list
+      github/list_issues:
+        args: {repo: [acme/payments]}
+      github/get_issue:
+        args: {repo: [acme/payments], number: any}
+
+      k8s/list_pods:
+        args: {namespace: [prod-sim]}
+      k8s/get_logs:
+        args: {namespace: [prod-sim], pod: any}
+        optional: {tail_lines: {min: 1, max: 500}}
+      k8s/scale_deployment:
+        args:
+          namespace: [prod-sim]
+          name: [payments-api]
+          replicas: {min: 1, max: 5} # 0 would switch it off
+
+      slack/post_message:
+        args: {channel: ["#sre-oncall"], text: any}
+
+      # kubernetes-mcp-server calls namespace optional and falls back to its own.
+      # Under args, a call without it is denied.
+      kube/pods_list_in_namespace:
+        args: {namespace: [prod-sim]}
+        optional: {labelSelector: any, fieldSelector: any, limit: any, continue: any}
+      kube/pods_log:
+        args: {namespace: [prod-sim], name: any}
+        optional: {container: any, previous: any, tail: {min: 1, max: 500}}
+      kube/resources_get: # reads any kind, so kind is what keeps Secrets out
+        args: {namespace: [prod-sim], kind: [Pod, Deployment], apiVersion: any, name: any}

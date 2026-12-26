@@ -76,7 +76,7 @@ def write_config(tmp: str, ports: dict, kube: str) -> str:
     cfg = open(os.path.join(ROOT, "deploy/policy/aegis.yaml"), encoding="utf-8").read()
     for name, svc in (("k8s", "k8s-tools"), ("github", "github-mock"), ("slack", "slack-mock")):
         cfg = cfg.replace(f"http://{svc}.mcp:8000/mcp", f"http://127.0.0.1:{ports[name]}/mcp")
-    cfg = cfg.replace("  kube: http://kube-mcp.mcp:8000/mcp", "  # kube")  # no local kubernetes-mcp-server
+    cfg = cfg.replace("http://kube-mcp.mcp:8000/mcp", "http://127.0.0.1:9/mcp")  # no local kubernetes-mcp-server
     cfg = cfg.replace("llm: http://host.k3d.internal:11434/api/chat", f"llm: {OLLAMA}/api/chat" if OLLAMA else "")
     cfg = cfg.replace("  # api_server:", f"  api_server: {kube}\n  # api_server:", 1)
     assert ".mcp:8000" not in cfg and "api_server: http" in cfg, "aegis.yaml layout changed; update write_config"

@@ -25,13 +25,14 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
 
-	"github.com/open-policy-agent/opa/v1/util"
+	"go.yaml.in/yaml/v3"
 )
 
 // The gateway holds each message in memory to inspect it, so these limit what one
@@ -54,18 +55,32 @@ const (
 // left for the user's token from the identity provider, where MCP clients put it.
 const workloadHeader = "Aegis-Workload-Token"
 
+// config is aegis.yaml. A word that isn't a field here stops the gateway from starting.
 type config struct {
-	Identity struct {
-		Audience  string         `json:"audience"`
-		APIServer string         `json:"api_server"`
-		Issuers   []issuerConfig `json:"issuers"`
-	} `json:"identity"`
-	Servers map[string]string `json:"servers"`
-	LLM     string            `json:"llm"`
-	Agents  map[string]struct {
-		Mode     string `json:"mode"`
-		IdpAgent string `json:"idp_agent"` // the provider's agent claim must equal this
-	} `json:"agents"`
+	Identity identityConfig         `yaml:"identity"`
+	Servers  map[string]string      `yaml:"servers"`
+	LLM      string                 `yaml:"llm"`
+	Agents   map[string]agentConfig `yaml:"agents"`
+}
+
+type identityConfig struct {
+	Audience  string         `yaml:"audience"`
+	APIServer string         `yaml:"api_server"`
+	Issuers   []issuerConfig `yaml:"issuers"`
+}
+
+type agentConfig struct {
+	Identity    string                `yaml:"identity"` // as TokenReview names the pod's ServiceAccount
+	Mode        string                `yaml:"mode"`
+	IdpAgent    string                `yaml:"idp_agent"`    // the provider's agent claim must equal this
+	RequireUser bool                  `yaml:"require_user"` // applied by aegis.rego, like the tools
+	Tools       map[string]toolConfig `yaml:"tools"`
+}
+
+type toolConfig struct {
+	UserGroup string               `yaml:"user_group"`
+	Args      map[string]yaml.Node `yaml:"args"`
+	Optional  map[string]yaml.Node `yaml:"optional"`
 }
 
 func main() {
@@ -152,8 +167,8 @@ func setup(ctx context.Context, path string, log *slog.Logger) (http.Handler, er
 	if err != nil {
 		return nil, err
 	}
-	var cfg config
-	if err := util.Unmarshal(raw, &cfg); err != nil {
+	cfg, err := parseConfig(raw)
+	if err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 	if cfg.Identity.Audience == "" {
@@ -179,13 +194,79 @@ func setup(ctx context.Context, path string, log *slog.Logger) (http.Handler, er
 	}
 	log.Info("aegis gateway starting", "servers", len(cfg.Servers), "agents", len(cfg.Agents),
 		"issuers", len(cfg.Identity.Issuers), "policy", pol.version)
-	return newHandler(&cfg, ids, pol, log)
+	return newHandler(cfg, ids, pol, log)
+}
+
+// parseConfig reads aegis.yaml and refuses anything it doesn't understand. The
+// policy engine loads the same file with the same YAML library, but would take a
+// mistyped word for a rule that never applies.
+func parseConfig(raw []byte) (*config, error) {
+	var cfg config
+	dec := yaml.NewDecoder(bytes.NewReader(raw))
+	dec.KnownFields(true)
+	if err := dec.Decode(&cfg); err != nil {
+		return nil, err
+	}
+	if err := dec.Decode(new(yaml.Node)); err != io.EOF {
+		return nil, errors.New("more than one YAML document")
+	}
+	for name := range cfg.Servers {
+		if strings.Contains(name, "/") {
+			return nil, fmt.Errorf("server name %q contains a slash", name)
+		}
+	}
+	seen := map[string]bool{"": true}
+	for name, a := range cfg.Agents {
+		if seen[a.Identity] {
+			return nil, fmt.Errorf("agent %s: identity %q is empty or used twice", name, a.Identity)
+		}
+		seen[a.Identity] = true
+		for tool, t := range a.Tools {
+			server, _, _ := strings.Cut(tool, "/")
+			if _, ok := cfg.Servers[server]; !ok {
+				return nil, fmt.Errorf("agent %s: tool %q: want <server>/<tool>, with a server listed under servers", name, tool)
+			}
+			for _, rules := range []map[string]yaml.Node{t.Args, t.Optional} {
+				for arg, rule := range rules {
+					if !validRule(&rule) {
+						return nil, fmt.Errorf("line %d: agent %s, %s: %s must be a list of allowed values, {min: number, max: number} or any", rule.Line, name, tool, arg)
+					}
+				}
+			}
+			for arg := range t.Optional {
+				if _, ok := t.Args[arg]; ok {
+					return nil, fmt.Errorf("agent %s, %s: %s is under both args and optional", name, tool, arg)
+				}
+			}
+		}
+	}
+	return &cfg, nil
+}
+
+// validRule reports whether n is a rule that aegis.rego can apply to an argument.
+func validRule(n *yaml.Node) bool {
+	if n.Kind == yaml.AliasNode {
+		n = n.Alias
+	}
+	switch n.Kind {
+	case yaml.ScalarNode:
+		return n.Value == "any"
+	case yaml.SequenceNode:
+		return !slices.ContainsFunc(n.Content, func(v *yaml.Node) bool {
+			return v.Kind != yaml.ScalarNode || v.ShortTag() == "!!null"
+		})
+	case yaml.MappingNode:
+		var r struct{ Min, Max *float64 }
+		return len(n.Content) == 4 && n.Decode(&r) == nil && r.Min != nil && r.Max != nil && *r.Min <= *r.Max
+	}
+	return false
 }
 
 type gateway struct {
 	ids      *tokenReviewer
 	users    *oidc
 	pol      *policy
+	names    map[string]string        // registered agent -> its name in the policy
 	modes    map[string]string        // registered agent -> enforce | observe
 	idpAgent map[string]string        // registered agent -> its identity at the provider
 	slots    map[string]chan struct{} // registered agent -> its MCP requests in flight
@@ -197,12 +278,14 @@ func newHandler(cfg *config, ids *tokenReviewer, pol *policy, log *slog.Logger) 
 	if err != nil {
 		return nil, err
 	}
-	g := &gateway{ids: ids, users: users, pol: pol, modes: map[string]string{}, idpAgent: map[string]string{}, slots: map[string]chan struct{}{}, log: log}
-	for agent, a := range cfg.Agents {
+	g := &gateway{ids: ids, users: users, pol: pol, names: map[string]string{}, modes: map[string]string{}, idpAgent: map[string]string{}, slots: map[string]chan struct{}{}, log: log}
+	for name, a := range cfg.Agents {
 		mode := cmp.Or(a.Mode, "enforce")
 		if mode != "enforce" && mode != "observe" {
-			return nil, fmt.Errorf("agent %s: mode %q, want enforce or observe", agent, a.Mode)
+			return nil, fmt.Errorf("agent %s: mode %q, want enforce or observe", name, a.Mode)
 		}
+		agent := a.Identity
+		g.names[agent] = name
 		g.modes[agent], g.idpAgent[agent] = mode, a.IdpAgent
 		g.slots[agent] = make(chan struct{}, maxInFlight)
 	}
@@ -521,7 +604,7 @@ func (g *gateway) mcp(server string, next http.Handler) http.Handler {
 		switch {
 		case msg.method == "tools/call":
 			d.tool, d.args = msg.tool, msg.args
-			in := map[string]any{"agent": agent, "server": server, "tool": d.tool, "args": d.args}
+			in := map[string]any{"agent": g.names[agent], "server": server, "tool": d.tool, "args": d.args}
 			if u != nil {
 				in["user"] = u
 			}
@@ -548,7 +631,7 @@ func (g *gateway) mcp(server string, next http.Handler) http.Handler {
 		case msg.method == "tools/list":
 			if mode == "enforce" {
 				ctx := r.Context()
-				keep := func(tool string) bool { return g.pol.allowed(ctx, agent, server, tool) }
+				keep := func(tool string) bool { return g.pol.allowed(ctx, g.names[agent], server, tool) }
 				r = r.WithContext(context.WithValue(ctx, keepKey{}, keep))
 			}
 			next.ServeHTTP(w, r)
