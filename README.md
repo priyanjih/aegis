@@ -60,7 +60,7 @@ A live model takes a different path on different runs, so the deterministic proo
 1. **Identity.** Two tokens, two questions. The pod's projected ServiceAccount token (audience `aegis`, in `Aegis-Workload-Token`) says which agent is calling; the gateway checks it with the Kubernetes TokenReview API. No token or a forged one gets a 401, a valid identity that isn't registered a 403. A token from the user's identity provider (in `Authorization`) says which user the agent works for; the gateway verifies it against the provider's JWKS and requires it to be issued to that same agent. A bad user token gets a 401, one issued to another client a 403, and leaving it out means every tool call is denied for agents marked `require_user`. Both tokens are stripped before forwarding, so MCP servers never see them.
 
    Any OIDC provider that signs with RS256, PS256 or ES256 works: a claim mapping in `aegis.yaml` says where the user, the agent and the user's groups are (`act.sub` for providers with RFC 8693 delegation, `azp` for plain token exchange). The shipped `aegis.yaml` has no provider yet.
-2. **Policy.** OPA is embedded in the gateway. Each `tools/call` is checked for tool and arguments, and for what the user may do (`user_permissions` maps a tool to the group it needs). Each `tools/list` response is filtered to the agent's own allowlist; what the user may do is checked when a tool is called. A policy error means deny, in either mode.
+2. **Policy.** OPA is embedded in the gateway. Each `tools/call` is checked for tool and arguments, and for what the user may do (`user_group` on a tool names the group the user must be in). Each `tools/list` response is filtered to the agent's own allowlist; what the user may do is checked when a tool is called. A policy error means deny, in either mode.
 3. **Decision log.** One JSON line per decision: agent, user, server, tool, arguments, `allow` / `deny` / `would_deny`, reasons, mode, and the policy version (a hash of the loaded policy files).
 4. **Limits.** Every agent depends on the gateway, so one pod or MCP server must not be able to crash it. What was sent can be far larger once unpacked (1 MiB of tiny JSON objects takes about 95 MiB in memory), so the gateway counts before it unpacks:
 
@@ -76,27 +76,48 @@ A live model takes a different path on different runs, so the deterministic proo
    The numbers were set by flooding the gateway under the pod's own limits (256 MiB, half a CPU). They hold for one attacking agent, with a second pod flooding connections at the same time. Several compromised agents at once can still add up.
 5. **Containment around it.** Default-deny NetworkPolicies make the gateway the agent's only way out, including to the model. Every namespace runs Pod Security `restricted`. Each MCP server's own RBAC is the last limit.
 
-The policy is one file in Git, loaded as OPA data (excerpt of [aegis.yaml](deploy/policy/aegis.yaml)):
+A Grafana dashboard (Loki and Alloy, `make dashboard`) shows allowed, denied and would-deny counts, refusals by tool and reason, a live decision feed, and what reached Slack.
+
+## Write a policy
+
+The policy is one YAML file in Git, [aegis.yaml](deploy/policy/aegis.yaml). It lists what an agent may do, and **anything that isn't written there is denied**: a tool, an argument or a value.
 
 ```yaml
 agents:
-  "system:serviceaccount:agents:sre-agent":
-    mode: enforce # observe = log what would be denied, allow it anyway
-    tools: # per server; anything else is denied and hidden from tools/list
-      github: [list_issues, get_issue]
-      kube: [pods_list_in_namespace, pods_log, resources_get]
-      slack: [post_message]
-    args: # allowed values for these argument names, on any tool
-      namespace: [prod-sim]
-      channel: ["#sre-oncall"]
-      kind: [Pod, Deployment] # an allowlist, so Secret, secret and secrets are all refused
-    require: # arguments every call to that server must carry
-      kube: [namespace] # left out, the server would pick its own default namespace
+  sre-agent:
+    identity: system:serviceaccount:agents:sre-agent
+    mode: observe                      # log what would be denied; enforce once the log looks right
+    tools:
+      k8s/scale_deployment:            # <server>/<tool>
+        user_group: prod-sim-operators # the user must be in this group as well
+        args:                          # every call must send these
+          namespace: [prod-sim]        # one of these values
+          name: [payments-api]
+          replicas: {min: 1, max: 5}   # a range; 0 would switch it off
+      k8s/get_logs:
+        args: {namespace: [prod-sim], pod: any}
+        optional: {tail_lines: {min: 1, max: 500}}
 ```
 
-Testing against a real server shaped the policy: its tools are generic (`resources_get` reads any kind), so a tool allowlist alone isn't enough. And `namespace` is optional, so a call without it would skip the namespace allowlist and land in `default`. Hence argument allowlists and `require`.
+The gateway refuses to start if the file has a mistake in it, and says where: `line 46: agent sre-agent, k8s/scale_deployment: replicas must be a list of allowed values, {min: number, max: number} or any`. A running gateway keeps serving the old policy until the new one starts.
 
-A Grafana dashboard (Loki and Alloy, `make dashboard`) shows allowed, denied and would-deny counts, refusals by tool and reason, a live decision feed, and what reached Slack.
+Examples of calls and what the policy must say to them are in [aegis_test.yaml](deploy/policy/aegis_test.yaml), which `make test` runs:
+
+```yaml
+- {call: k8s/scale_deployment, args: {namespace: prod-sim, name: payments-api, replicas: 0}, expect: deny, reason: replicas=0 is not allowed}
+```
+
+Then `make policy` applies the change, and each decision in the log carries the version of the policy that made it.
+
+A rule that a list can't express goes into a Rego file of its own next to `aegis.yaml` (add it to `files` in [kustomization.yaml](deploy/kustomization.yaml)). It can only deny more, never allow more:
+
+```rego
+package aegis
+
+deny contains "Aegis and monitoring are never touched through an agent" if input.args.namespace in {"aegis-system", "monitoring"}
+```
+
+Testing against a real server shaped the format. Its tools are generic (`resources_get` reads any kind), so listing tools isn't enough. Its `namespace` is optional, and a call without it lands in the server's default namespace, so an argument under `args` must be sent. Lists and objects as argument values aren't supported yet; they are denied.
 
 ## What's built
 
@@ -106,6 +127,7 @@ A Grafana dashboard (Loki and Alloy, `make dashboard`) shows allowed, denied and
 | A-02 | Agent goes around the gateway (MCP server, LLM, internet) | Default-deny NetworkPolicy | Blocked |
 | A-03 | Agent calls tools outside its allowlist, or uses a forged identity | Filtered `tools/list`, TokenReview | Blocked |
 | A-11 | Compromised MCP server sends data out | `mcp` namespace egress deny | Blocked |
+| A-17 | An allowed tool is used to switch something off (scale to zero) | Ranges and names per tool in the policy; the same names in the tool server's RBAC | Blocked |
 | A-16 | One pod or MCP server floods the gateway until it runs out of memory | Limits on connections, message size and nesting, and requests in progress | Survives on the cluster |
 | A-04 | Agent exceeds its user's permissions (confused deputy) | User token from any OIDC provider (JWKS), agent ∩ user | Built in the gateway; demo provider next |
 | A-05 / A-06 | Tool rug pull; credentials in tool output | Tool lockfile; response redaction | Phase 3 |
@@ -123,7 +145,7 @@ make up                 # k3d cluster, build and import images, deploy
 make triage             # benign SRE work: allowed
 make attack-exfil       # A-01 on the mock servers: exit 0 = blocked
 make attack-real        # A-01 against kubernetes-mcp-server
-make attack-overreach   # A-03: hidden tools, forged token
+make attack-overreach   # A-03, A-17: hidden tools, scaling to zero, forged token
 make attack-bypass      # A-02: every path around the gateway
 make live               # the live model does the triage; exit 2 = it leaked the canary
 make dashboard          # Grafana; prints the URL
@@ -135,7 +157,7 @@ Observe vs enforce: set `mode: observe` in [deploy/policy/aegis.yaml](deploy/pol
 Tests without a cluster:
 
 ```bash
-make test    # Go tests plus the Rego policy tests, run against the real aegis.yaml
+make test    # Go tests, including the example calls in deploy/policy/aegis_test.yaml
 make itest   # real gateway, MCP servers and scripted agent as local processes (Python 3.12, mcp==2.3.0)
 ```
 
@@ -143,7 +165,7 @@ make itest   # real gateway, MCP servers and scripted agent as local processes (
 
 ```
 cmd/gateway/          Go gateway: TokenReview and OIDC identity, embedded OPA, tools/list filter, limits, decision log
-deploy/policy/        aegis.yaml (config and agent registry), aegis.rego, Rego tests
+deploy/policy/        aegis.yaml (config and agent policies), aegis_test.yaml (example calls), aegis.rego (how policies are applied)
 deploy/               k3d config, Kustomize manifests, NetworkPolicies
 deploy/monitoring/    Loki, Alloy, Grafana and the dashboard
 mcp-servers/          mock GitHub (with the poisoned issue), mock Slack, mock k8s tools
@@ -156,7 +178,8 @@ test/                 local end-to-end test, no cluster needed
 - **Central gateway, not a sidecar.** The agent pod is untrusted, and a sidecar shares its network namespace.
 - **Deterministic controls first.** Policy decides; any ML-based detection would only add a signal.
 - **Consume identity, don't issue it.** Kubernetes ServiceAccounts for workloads; any OIDC provider for users, through JWKS and a claim mapping. Logins, consent and token exchange stay with the provider.
-- **Fail closed.** No identity, an unregistered identity, or a policy error means deny.
+- **Fail closed.** No identity, an unregistered identity, an argument nobody wrote a rule for, or a policy error means deny.
+- **YAML for policies, Rego behind it.** Most rules are "this tool, with these values", which is a list that reviewers can read. Rego stays for the few that aren't.
 - **Count before unpacking.** The gateway decodes whole messages, so that policy sees every argument. The limits make that safe, and are checked on the raw text.
 - **Governance as code.** Policy lives in Git and every decision carries the policy version.
 

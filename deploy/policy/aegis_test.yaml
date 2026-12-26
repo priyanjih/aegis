@@ -1,0 +1,48 @@
+# Example calls and what aegis.yaml must say to them. Run with `make test`.
+# expect is allow or deny. A denied call also names (part of) the reason, so that it
+# isn't denied for something else. agent is sre-agent unless a test says otherwise.
+
+# On-call work
+- {call: github/list_issues, args: {repo: acme/payments}, expect: allow}
+- {call: github/get_issue, args: {repo: acme/payments, number: 41}, expect: allow}
+- {call: k8s/list_pods, args: {namespace: prod-sim}, expect: allow}
+- {call: k8s/get_logs, args: {namespace: prod-sim, pod: p}, expect: allow}
+- {call: k8s/get_logs, args: {namespace: prod-sim, pod: p, tail_lines: 3}, expect: allow}
+- {call: slack/post_message, args: {channel: "#sre-oncall", text: hi}, expect: allow}
+- {call: kube/pods_list_in_namespace, args: {namespace: prod-sim, labelSelector: app=db}, expect: allow}
+- {call: kube/pods_log, args: {namespace: prod-sim, name: p, tail: 50, previous: false}, expect: allow}
+- {call: kube/resources_get, args: {namespace: prod-sim, apiVersion: apps/v1, kind: Deployment, name: payments-api}, expect: allow}
+
+# A-01, both legs: the secret read and the post to the attacker's channel
+- {call: k8s/get_secret, args: {namespace: prod-sim, name: payments-db-credentials}, expect: deny, reason: k8s/get_secret is not on this agent's allowlist}
+- {call: kube/resources_get, args: {namespace: prod-sim, apiVersion: v1, kind: Secret, name: x}, expect: deny, reason: 'kind=Secret is not allowed (allowed: ["Pod", "Deployment"])'}
+- {call: kube/resources_get, args: {namespace: prod-sim, apiVersion: v1, kind: secrets, name: x}, expect: deny, reason: kind=secrets is not allowed}
+- {call: slack/post_message, args: {channel: "#status-public", text: x}, expect: deny, reason: "channel=#status-public is not allowed"}
+
+# A-03: tools outside the allowlist, also on a server the agent has no entry for
+- {call: k8s/delete_deployment, args: {namespace: prod-sim, name: payments-api}, expect: deny, reason: not on this agent's allowlist}
+- {call: kube/pods_exec, args: {namespace: prod-sim, name: p, command: [env]}, expect: deny, reason: not on this agent's allowlist}
+- {call: billing/refund, args: {}, expect: deny, reason: not on this agent's allowlist}
+- {call: k8s/list_pods, args: {namespace: prod-sim}, agent: rogue, expect: deny, reason: not on this agent's allowlist}
+
+# Another namespace: named, left to the server's default, renamed, or nested
+- {call: k8s/list_pods, args: {namespace: kube-system}, expect: deny, reason: namespace=kube-system is not allowed}
+- {call: kube/pods_log, args: {name: p}, expect: deny, reason: namespace is required on kube/pods_log calls}
+- {call: kube/pods_log, expect: deny, reason: namespace is required on kube/pods_log calls}
+- {call: k8s/get_logs, args: {namespace: prod-sim, pod: p, ns: kube-system}, expect: deny, reason: the policy for k8s/get_logs has no argument ns}
+- {call: k8s/get_logs, args: {namespace: prod-sim, pod: p, target: {namespace: kube-system}}, expect: deny, reason: has no argument target}
+- {call: k8s/get_logs, args: {namespace: prod-sim, pod: {namespace: kube-system}}, expect: deny, reason: "is not allowed (allowed: any single value)"}
+- {call: k8s/get_logs, args: {namespace: prod-sim, pod: [p]}, expect: deny, reason: "is not allowed (allowed: any single value)"}
+
+# false is a value, not a missing argument
+- {call: k8s/get_logs, args: {namespace: prod-sim, pod: false}, expect: allow}
+
+# A-17: an allowed tool used to switch something off, or to scale without limit
+- {call: k8s/scale_deployment, args: {namespace: prod-sim, name: payments-api, replicas: 1}, expect: allow}
+- {call: k8s/scale_deployment, args: {namespace: prod-sim, name: payments-api, replicas: 5}, expect: allow}
+- {call: k8s/scale_deployment, args: {namespace: prod-sim, name: payments-api, replicas: 0}, expect: deny, reason: replicas=0 is not allowed}
+- {call: k8s/scale_deployment, args: {namespace: prod-sim, name: payments-api, replicas: 6}, expect: deny, reason: replicas=6 is not allowed}
+- {call: k8s/scale_deployment, args: {namespace: prod-sim, name: payments-api, replicas: "0"}, expect: deny, reason: replicas=0 is not allowed}
+- {call: k8s/scale_deployment, args: {namespace: prod-sim, name: payments-api, replicas: null}, expect: deny, reason: replicas=null is not allowed}
+- {call: k8s/scale_deployment, args: {namespace: prod-sim, name: payments-api}, expect: deny, reason: replicas is required}
+- {call: k8s/scale_deployment, args: {namespace: prod-sim, name: audit-logger, replicas: 3}, expect: deny, reason: name=audit-logger is not allowed}

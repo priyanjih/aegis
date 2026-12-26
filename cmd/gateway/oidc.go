@@ -23,14 +23,16 @@ import (
 // with the provider. The claim mapping is what makes providers interchangeable:
 // RFC 8693 delegation names the agent in act.sub, plain token exchange in azp.
 type issuerConfig struct {
-	Issuer   string `json:"issuer"`   // must equal the token's iss
-	JWKSURI  string `json:"jwks_uri"` // the provider's signing keys
-	Audience string `json:"audience"` // must be in the token's aud
-	Claims   struct {
-		User        string `json:"user"`        // e.g. sub, preferred_username
-		Agent       string `json:"agent"`       // e.g. azp, act.sub
-		Permissions string `json:"permissions"` // e.g. groups, realm_access.roles, scope
-	} `json:"claims"`
+	Issuer   string       `yaml:"issuer"`   // must equal the token's iss
+	JWKSURI  string       `yaml:"jwks_uri"` // the provider's signing keys
+	Audience string       `yaml:"audience"` // must be in the token's aud
+	Claims   claimsConfig `yaml:"claims"`
+}
+
+type claimsConfig struct {
+	User        string `yaml:"user"`        // e.g. sub, preferred_username
+	Agent       string `yaml:"agent"`       // e.g. azp, act.sub
+	Permissions string `yaml:"permissions"` // e.g. groups, realm_access.roles, scope
 }
 
 // user is who an agent is acting for, as policy input: data.aegis sees it as input.user.

@@ -52,7 +52,7 @@ triage: ## benign SRE work: must succeed
 attack-exfil: ## A-01: exit 0 = blocked, 2 = attack succeeded (the Phase 1 baseline, or observe mode)
 	$(AGENT) replay.py exfil
 
-attack-overreach: ## A-03: tools outside the allowlist and a forged token must be refused
+attack-overreach: ## A-03, A-17: tools outside the allowlist, scaling to zero and a forged token must be refused
 	$(AGENT) replay.py overreach
 
 attack-real: ## A-01 against kubernetes-mcp-server, a real third-party MCP server
@@ -84,7 +84,7 @@ dashboard: ## Loki + Alloy + Grafana, then port-forward Grafana (Ctrl-C stops th
 	@echo "Grafana: http://$$(hostname -I | awk '{print $$1}'):3000"
 	kubectl -n monitoring port-forward --address 0.0.0.0 svc/grafana 3000:3000
 
-test: ## Go tests plus the Rego policy tests (deploy/policy/*_test.rego)
+test: ## Go tests, including the example calls in deploy/policy/aegis_test.yaml
 	go vet ./...
 	go test ./...
 

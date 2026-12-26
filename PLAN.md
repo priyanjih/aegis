@@ -1,6 +1,6 @@
 # Aegis: Governance & Security Control Plane for AI Agents on Kubernetes
 
-**Status:** Phases 1, 1.5 and 2.5 (dashboard) complete; Phase 2 done; Phase 2b (user identity) built in the gateway, demo provider next. Everything through 2.5 verified on k3d · **Updated:** 2026-12-25
+**Status:** Phases 1, 1.5 and 2.5 (dashboard) complete; Phase 2 done; Phase 2b (user identity) built in the gateway, demo provider next; Phase 2c (policy format) built. Everything through 2.5 verified on k3d · **Updated:** 2026-12-26
 **Type:** Portfolio project
 
 > We can't stop an agent from being tricked. We can stop a tricked agent from doing damage, and prove what happened.
@@ -120,7 +120,7 @@ agents ns                aegis-system ns                 mcp ns (sandboxed)
                             └─ hash-chained audit ──► Loki/Grafana
 Kyverno: signed images, hardened pods, auto NetworkPolicy for new MCP servers
 Pod Security Admission: restricted on every Aegis namespace
-Git: Rego policies, tool lockfile, agent registry   (PR = approval trail)
+Git: agent policies (YAML, Rego), tool lockfile     (PR = approval trail)
 ```
 
 Layers, from outermost in:
@@ -152,7 +152,7 @@ A request of up to 1 KiB is read before it queues, so a cancel doesn't wait behi
 | Part | Choice | Why |
 |---|---|---|
 | Gateway and `aegis` CLI | **Go** | Standard-library reverse proxy and SSE streaming; OPA embeds as a library (no sidecar); client-go for TokenReview; static binary on distroless; same ecosystem as K8s, OPA, Kyverno, Cosign. |
-| Policies | **Rego** (OPA) | Industry standard, `opa test` for unit tests, built-in decision logs. |
+| Policies | **YAML**, applied by **Rego** (OPA) | Reviewers can read a list of tools and values. Rego covers rules that a list can't express. |
 | MCP servers and agent | **Python**, MCP SDK 2.x (`MCPServer`) | Tool servers take a few lines; most real agents are Python. A Go gateway in front of them shows it works with any framework. |
 | Kubernetes manifests | **Kustomize** (`kubectl apply -k`) | Built into `kubectl`; one environment needs no Helm templating. |
 | Cluster | **k3d** (k3s) | Fast local cluster; k3s enforces NetworkPolicy out of the box. |
@@ -204,9 +204,9 @@ Each phase ends with an attack being blocked, so the project is demoable at ever
 - [x] User identity: moved to its own phase, consumed from an identity provider. See Phase 2b.
 - [x] `deploy/policy/aegis.yaml` (identity, servers, llm, agent registry) from a generated ConfigMap replaces `AEGIS_UPSTREAMS`. Its hash suffix rolls the gateway when policy changes (`make policy`).
 - [x] Observe and enforce modes per agent; fail closed (no or bad token = 401, unregistered = 403, policy error = deny in either mode)
-- [x] OPA embedded in the gateway. `aegis.yaml` is loaded as policy data, so the registry lives in one file: per-agent tool allowlist per server, allowed argument values (`repo`, `namespace`, `channel`) on any tool, plus one custom rule (replicas ≤ 5)
+- [x] OPA embedded in the gateway. `aegis.yaml` is loaded as policy data, so the registry lives in one file: per-agent tool allowlist per server, allowed argument values (`repo`, `namespace`, `channel`) on any tool, plus one custom rule (replicas ≤ 5). Replaced by per-tool rules in Phase 2c.
 - [x] `tools/list` responses filtered per agent (JSON and SSE); JSON-RPC batches rejected; methods other than tools, discovery, ping and notifications refused
-- [x] Rego tests in `deploy/policy/aegis_test.rego`, run against the real `aegis.yaml` by `go test ./...` (OPA's test runner, no `opa` CLI needed)
+- [x] Rego tests in `deploy/policy/aegis_test.rego`, run against the real `aegis.yaml` by `go test ./...` (OPA's test runner, no `opa` CLI needed). Replaced by YAML examples in Phase 2c.
 - [x] Denials go back as JSON-RPC errors (`-32001`, with the reasons), so a live model reads why it was refused. The agent's token is stripped before forwarding, so MCP servers never see it.
 - [x] One `decision` JSON line per tools/call or refusal: agent, server, tool, args, decision (`allow`, `deny`, `would_deny`), reasons, mode, policy version (sha256 of the loaded files), status, latency
 - [x] Verified on the cluster (2026-12-05): `triage` allowed; **A-01 blocked** (`get_secret` denied); **A-03 blocked** (`get_secret` and `delete_deployment` hidden from `tools/list` and denied, forged token refused); `bypass` 5/5; the live model, through the authenticated `/llm` route, sees only its 6 allowed tools; observe mode lets A-01 through and logs `would_deny`.
@@ -266,7 +266,7 @@ User permissions come from a directory-backed claim (groups or roles), not from 
 - [x] 2b.1 Verification: `identity.issuers` in `aegis.yaml` (issuer, JWKS URI, audience, claim mapping with dotted paths such as `act.sub` or `realm_access.roles`). Checks `iss`, `aud`, `exp`/`nbf` with small skew, an algorithm allowlist (RS256, PS256, ES256; never `none` or HS*), and the signature against the provider's JWKS. Uses `lestrrat-go/jwx/v3`, already in the dependency tree through OPA. Policy input gains `user` (id, agent, permissions); the decision log records the user's id. Per agent: `idp_agent` (binding) and `require_user`. Invalid token = 401, binding mismatch = 403, missing user token = every tool call denied when the agent has `require_user`. The caller is told what was refused; the reason goes to the decision log only. Tests mint tokens with a throwaway key and serve JWKS from `httptest`, so CI needs no network.
   - A permissions claim sent as one string counts as one group; only `scope` and `scp` are split on spaces. Tokens over 16 KiB are refused before they are decoded.
   - The JWKS cache: refetched on an unknown `kid` (at most every 10 s) and in the background once it is 5 minutes old. One fetch is shared by every request that needs it, and doesn't depend on any caller: an agent that hangs up can't cancel it for the others. A failed fetch keeps the old keys, but none older than 15 minutes is used, so a revoked key stops working even if the provider is down.
-- [x] 2b.2 Agent ∩ user: the `user_permissions` (tool to group) and `require_user` rules in `aegis.rego`, tested through the gateway. The shipped `aegis.yaml` turns them on together with the demo provider (2b.3). `tools/list` is filtered by agent only, so a user can see a tool that is then denied when called.
+- [x] 2b.2 Agent ∩ user: the `user_group` (per tool) and `require_user` rules in `aegis.rego`, tested through the gateway. The shipped `aegis.yaml` turns them on together with the demo provider (2b.3). `tools/list` is filtered by agent only, so a user can see a tool that is then denied when called.
 - [ ] 2b.3 Keycloak profile (`deploy/idp/keycloak/`), the agent's token exchange, and scripted A-04 (`make attack-deputy`).
 - [ ] 2b.4 Second provider profile, to prove the swap with no code change.
 - **Exit criteria:** forged, expired, wrong-audience and wrong-agent tokens refused; A-04 blocked on both provider profiles with no Aegis code change; `triage` still allowed for `alice`.
@@ -274,9 +274,20 @@ User permissions come from a directory-backed claim (groups or roles), not from 
 
 **Headers (decided):** the provider's token in `Authorization`, as the MCP authorization spec expects; the ServiceAccount token in `Aegis-Workload-Token`. The gateway strips both before forwarding.
 
+### Phase 2c: a policy people can write
+Found while testing live: `scale_deployment` had an upper limit but no lower one, so an allowed call could switch a service off; an argument with an unknown name passed; and a mistyped rule was silently ignored. All three came from the format, which listed allowed values once per agent for any tool.
+- [x] Each tool lists its arguments with a list of values, a range or `any`. Whatever isn't written is denied, including an argument nobody thought of.
+- [x] A mistake in `aegis.yaml` stops the gateway from starting and names the line.
+- [x] Example calls in `aegis_test.yaml`, so that a policy and its tests are written in the same language.
+- [x] `k8s-tools` may scale only `payments-api` in Kubernetes too, in case the tool server is the attacker.
+- [ ] A schema file, so that editors suggest fields and mark mistakes while typing.
+- **Exit criteria:** A-17 blocked; `triage` still allowed.
+
 ### Phase 3: tool integrity and content signals (week 3)
 - [ ] `aegis lock`: hash each tool's name, description and input schema into `tools.lock` (in Git)
 - [ ] Gateway quarantines tools whose hash doesn't match the lockfile
+- [ ] `aegis init`: writes a first policy from a server's tool list, for a person to cut down. Here because it reads the same list as `aegis lock`. It doesn't learn from past calls, since an attack among them would become a rule.
+- [ ] `aegis explain`: prints a policy in plain English for reviewers
 - [ ] Response rules in the same OPA policy: secret patterns and injection markers in tool results, flagged or redacted. No separate scanner.
 - [ ] Seen on the real server: `resources_get` on a Secret also returns the `last-applied-configuration` annotation, which holds the **plaintext** value, so redacting base64 `data` alone isn't enough.
 - [ ] The same redaction applies to `args` in the decision log, which today records arguments as sent (an observe-mode exfil puts the canary in the log).
@@ -284,6 +295,7 @@ User permissions come from a directory-backed claim (groups or roles), not from 
 
 ### Phase 4: human oversight and limits (week 4)
 - [ ] Risk level per tool: `read`, `write`, `destructive`
+- [ ] A never list: Aegis itself, logging, monitoring and the identity provider can't be changed through any agent, even with an approval
 - [ ] Destructive calls wait for `aegis approve <id>`, which issues an Ed25519 token bound to agent, tool, argument hash, expiry and a single-use ID
 - [ ] Budgets and kill switch as policy inputs (call counters, a flag in policy data), not separate components
 - [ ] Session rules (data flow): policy data labels tools as `untrusted` source (GitHub reads), `private` source (logs, secrets) or `public` sink (issue comments, public channels). The gateway records which labels the caller has touched and passes them to policy. Starter rule: once a caller has touched both `untrusted` and `private`, a `public` sink needs approval. This is the lethal trifecta written as a rule.
@@ -323,6 +335,7 @@ User permissions come from a directory-backed claim (groups or roles), not from 
 | A-13 | Over-eager agent pastes a credential into an internal channel (no attacker; seen live with qwen3:8b) | A3 | P2, P3 | No `get_secret` for `sre-agent`; response rule redaction | LLM02, LLM06 |
 | A-14 | Exfiltration through allowed tools only: the injection makes the agent paste pod logs into a public issue comment | A1 | P4 | Session rule: `untrusted` + `private` touched, so a `public` sink needs approval | LLM01, LLM02 |
 | A-16 | One pod or MCP server floods the gateway until it runs out of memory, which stops every agent | A1, A2 | P2b | Limits on connections per address, headers, message size, JSON items and nesting, and requests in progress per agent | LLM10 |
+| A-17 | Agent switches something off with a tool it may use (`scale_deployment` to 0) | A1, A3 | P2c | Ranges and names per tool; the same names in the tool server's RBAC | LLM06 |
 
 To do: add a column mapping each attack to the **OWASP Top 10 for Agentic Applications**.
 
@@ -364,6 +377,8 @@ To do: add a column mapping each attack to the **OWASP Top 10 for Agentic Applic
 | 2026-12-05 | Dashboard moved forward (Phase 2.5) for demo value. Alloy reads logs through the API, not hostPath, to keep PSA `restricted` everywhere. Aegis still only writes JSON to stdout; Loki and Grafana stand in for the client's SIEM. |
 | 2026-12-05 | Live agent built now (Phase 1.5) rather than in Phase 6, so the "before" shot and Phase 2 are tested against a real model. |
 | 2026-12-05 | Dev environment: Docker Engine and k3d inside WSL2 (Ubuntu 24.04); run `make` from the repo inside WSL. Makefile exports `KUBECONFIG`, because k3s's bundled kubectl ignores `~/.kube/config`. |
+| 2026-12-26 | Policies are YAML lists per tool, applied by Rego. Cedar and CEL were considered: Cedar is the closest fit and used by similar products, but it is one more language to learn, and a condition only looks at the arguments it names. The list says what is allowed, so everything else can be denied. The cost is repetition (`namespace` on each tool). |
+| 2026-12-26 | Policy tests are YAML too, run by `go test`, and replace the Rego tests: people who write YAML policies shouldn't need Rego to test them. |
 
 **Open**
 - ~~Swap `k8s-tools` for an off-the-shelf server.~~ Done differently: `kubernetes-mcp-server` runs next to `k8s-tools` (see Phase 2), so the existing scenarios stay deterministic.
@@ -383,7 +398,7 @@ gateway.Dockerfile
 mcp-servers/          Python MCP servers + Dockerfile
 agent/                Python SRE agent: replay.py (scripted) + live.py (Ollama) + gw.py (token) + Dockerfile
 deploy/               k3d config + Kustomize manifests
-deploy/policy/        aegis.yaml (config + agent registry), aegis.rego, aegis_test.rego
+deploy/policy/        aegis.yaml (config + agent policies), aegis_test.yaml (example calls), aegis.rego (how policies are applied)
 deploy/monitoring/    Loki, Alloy, Grafana and the Aegis dashboard (make dashboard)
 test/                 local end-to-end test (no cluster) + fake in-memory cluster for k8s_tools
 ```
@@ -405,7 +420,7 @@ make exfil-log       # what reached Slack
 make attack-bypass   # A-02: every direct path blocked, gateway reachable
 make attack-mcp-egress  # A-11: compromised k8s-tools can't reach the internet
 make live            # real LLM (Ollama on the host) triages; exit 2 = it leaked the canary
-make test            # Go tests + Rego policy tests
+make test            # Go tests, including the policy examples
 make itest           # no cluster: gateway + servers + agents locally (Go + Python env)
 make gw-log          # everything the gateway logged
 make down
