@@ -6,7 +6,8 @@
 #    "user": {"id": "alice", "agent": "sre-agent", "permissions": ["prod-sim-operators"]}}
 #
 # input.user is present only when the call carries a verified user token.
-# data.agents comes from aegis.yaml. The gateway refuses to start if that file has
+# data.agents comes from aegis.yaml, data.custom from other .rego files next to this
+# one. The gateway refuses to start if that file has
 # a mistake in it, so these rules don't check its shape.
 package aegis
 
@@ -18,6 +19,10 @@ tool := agent.tools[id]
 
 # Also asked on its own for each tool in a tools/list response, to hide the rest.
 tool_allowed if agent.tools[id]
+
+# Rules of your own, in package custom: deny contains "reason" if ...
+# They can only deny more.
+deny contains msg if some msg in data.custom.deny
 
 deny contains msg if {
 	not tool_allowed

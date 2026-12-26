@@ -113,7 +113,7 @@ servers: {k8s: %q}
 llm: %q
 agents:
   sre: {identity: "sa:sre", idp_agent: sre-agent, tools: {k8s/get_logs: {optional: {namespace: [prod-sim], x: any, tail: any, text: any}}, k8s/scale_deployment: {user_group: ops}}}
-  watcher: {identity: "sa:watcher", mode: observe, tools: {k8s/get_logs: }}
+  watcher: {identity: "sa:watcher", mode: observe, tools: {k8s/get_logs: {}}}
   deputy: {identity: "sa:deputy", idp_agent: sre-agent, require_user: true, tools: {k8s/get_logs: {}}}
 `, kube.URL, idp.jwks.URL+"/certs", up.URL+"/mcp", up.URL+"/api/chat")
 	rego, err := os.ReadFile("../../deploy/policy/aegis.rego")
@@ -122,6 +122,16 @@ agents:
 	}
 	os.WriteFile(filepath.Join(dir, "aegis.yaml"), []byte(cfg), 0o600)
 	os.WriteFile(filepath.Join(dir, "aegis.rego"), rego, 0o600)
+	os.WriteFile(filepath.Join(dir, "own.rego"), []byte(`package custom
+
+deny contains "no weekends" if input.args.text == "saturday"
+
+two := 1 if input.args.text == "break the policy"
+
+two := 2 if input.args.text == "break the policy"
+
+deny contains "never" if two == 3
+`), 0o600)
 	var logs logBuffer
 	h, err := setup(context.Background(), filepath.Join(dir, "aegis.yaml"), slog.New(slog.NewTextHandler(&logs, nil)))
 	if err != nil {
@@ -206,6 +216,13 @@ agents:
 		{"text in an answer isn't made longer", "sre", "", `{"jsonrpc":"2.0","id":"<a&b>","method":"<c&d>"}`, 200, `"message":"aegis denied this call: method <c&d> is not allowed through Aegis"},"id":"<a&b>"`, false},
 		{"long value in a reason", "sre", "", callArg("namespace", `"`+strings.Repeat("x", 2*maxReason)+`"`), 200, strings.Repeat("x", maxReason-len("namespace=")) + `..."`, false},
 		{"many unknown arguments give one short reason", "sre", "", `{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"get_logs","arguments":{` + manyArgs + `}}}`, 200, `"message":"aegis denied this call: the policy for k8s/get_logs has no argument a0, a1, a10, a100, a1000"`, false},
+		{"custom rule", "sre", "", callArg("text", `"saturday"`), 200, "aegis denied this call: no weekends", false},
+		{"policy error", "sre", "", callArg("text", `"break the policy"`), 200, "aegis denied this call: policy error", false},
+		{"policy error in observe", "watcher", "", callArg("text", `"break the policy"`), 200, "aegis denied this call: policy error", false},
+		{"longest number", "sre", "", argBody(strings.Repeat("9", maxNumber)), 200, `"upstream":true`, true},
+		{"number too long", "sre", "", argBody("[1, " + strings.Repeat("9", maxNumber+1) + "]"), 400, "a number of 101 characters", false},
+		{"fraction too long", "sre", "", argBody("-0." + strings.Repeat("0", maxNumber) + "1"), 400, "a number of 104 characters", false},
+		{"digits in text", "sre", "", argBody(`"` + strings.Repeat("9", maxNumber+1) + `"`), 200, `"upstream":true`, true},
 		{"invalid UTF-8", "sre", "", argBody("\"\xff\""), 400, "not valid UTF-8", false},
 		{"large text", "sre", "", argBody(`"` + strings.Repeat("x", maxBody-200) + `"`), 200, `"upstream":true`, true},
 		{"tools/list too large", "sre", "", `{"jsonrpc":"2.0","id":5,"method":"tools/list"}`, 502, "", true},
@@ -513,10 +530,16 @@ func TestPolicy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := parseConfig(raw); err != nil {
+	cfg, err := parseConfig(raw)
+	if err != nil {
 		t.Fatal(err)
 	}
-	pol, err := loadPolicy(context.Background(), []string{dir + "aegis.yaml", dir + "aegis.rego"})
+	for name, a := range cfg.Agents {
+		if a.Mode != "enforce" { // fine for a demo, not for a commit
+			t.Errorf("%s ships in mode %q", name, a.Mode)
+		}
+	}
+	pol, err := loadPolicy(context.Background(), dir+"aegis.yaml")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -567,30 +590,39 @@ agents:
     tools:
       k8s/scale:
         args: {namespace: [prod-sim, 7], replicas: {min: 1, max: 5}, name: any}
+        optional: {dry_run: any}
+      k8s/logs: {args: {namespace: &ns [prod-sim], from: *ns}}
 `
 	if _, err := parseConfig([]byte(good)); err != nil {
 		t.Fatal(err)
 	}
 	for _, c := range []struct{ old, new, want string }{
-		{"args:", "arg:", "line 7: field arg not found"},
+		{"args: {namespace: [prod-sim, 7]", "arg: {namespace: [prod-sim, 7]", "line 7: field arg not found"},
 		{"identity:", "identiy:", "line 4: field identiy not found"},
 		{"servers:", "user_permissions: {}\nservers:", "line 1: field user_permissions not found"},
 		{"max: 5", "mx: 5", "line 7: agent sre, k8s/scale: replicas must be"},
 		{"max: 5", "max: 5, mx: 6", "replicas must be"},
 		{"max: 5", `max: "5"`, "replicas must be"},
-		{"min: 1", "min: ", "replicas must be"}, // policy would read an empty minimum as none
+		{"min: 1", "min: ", "line 7: min has no value"}, // the policy would read it as no minimum
+		{"{min: 1, max: 5}", "{<<: {min: 1, max: 9}, mx: 5}", "<< is not supported"},
+		{"dry_run: any", "dry_run: all", "line 8: agent sre, k8s/scale: dry_run must be"},
+		{"dry_run: any", "name: any", "name is under both args and optional"},
+		{"name: any}", "1: [a], 0x1: any}", "line 7: the key 1 must be text"}, // one key for the policy: the last one wins
+		{"name: any}", "name: !!str any}", "tags such as"},
+		{"identity: sa:sre", "identity: sa:sre\n    require_user: no", "line 5: agent sre: require_user must be true or false"},
+		{"identity: sa:sre", "identity: sa:sre\n    mode: enforced", `mode "enforced", want enforce or observe`},
+		{"k8s/scale", "k8s/*", "no wildcard"},
+		{"k8s/scale", "k8s/", "no wildcard"},
 		{"min: 1", "min: 6", "replicas must be"},
-		{"{min: 1, max: 5}", "", "replicas must be"},
+		{"{min: 1, max: 5}", "", "replicas has no value"},
 		{"{min: 1, max: 5}", "3", "replicas must be"},
 		{"[prod-sim, 7]", "[prod-sim, null]", "namespace must be"},
 		{"[prod-sim, 7]", "[[prod-sim]]", "namespace must be"},
-		{"name: any}", "name: any}\n        optional: {name: any}", "name is under both args and optional"},
 		{"name: any}", "name: any, name: any}", "already defined"},
 		{"k8s/scale", "k8/scale", `tool "k8/scale": want <server>/<tool>`},
 		{"agents:", "---\nagents:", "more than one YAML document"},
 		{"identity: sa:sre", "mode: enforce", `identity "" is empty or used twice`},
 		{"agents:", "agents:\n  copy: {identity: sa:sre}", `identity "sa:sre" is empty or used twice`},
-		{"servers: {k8s:", `servers: {k8s/x: "http://x/mcp", k8s:`, `server name "k8s/x" contains a slash`},
 	} {
 		if strings.Count(good, c.old) != 1 {
 			t.Fatalf("%q must occur once", c.old)
@@ -599,6 +631,61 @@ agents:
 		if err == nil || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("%q -> %q: got %v, want %q", c.old, c.new, err, c.want)
 		}
+	}
+}
+
+// TestPolicyLoad: what loadPolicy refuses, and that a panic in OPA is a denial.
+func TestPolicyLoad(t *testing.T) {
+	const shipped = "../../deploy/policy/"
+	dir := t.TempDir()
+	path := filepath.Join(dir, "aegis.yaml")
+	for _, f := range []string{"aegis.yaml", "aegis.rego"} {
+		b, err := os.ReadFile(shipped + f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		os.WriteFile(filepath.Join(dir, f), b, 0o600)
+	}
+	scale := func(replicas any) map[string]any {
+		return map[string]any{"agent": "sre-agent", "server": "k8s", "tool": "scale_deployment",
+			"args": map[string]any{"namespace": "prod-sim", "name": "payments-api", "replicas": replicas}}
+	}
+	for _, c := range []struct{ own, loadErr, denied string }{
+		{"", "", ""},
+		{"package custom\n\ndeny contains \"no\" if input.args.replicas == 3", "", "no"},
+		{"package custom\n\ndeny contains \"no\" if input.args.replicas == 4", "", ""},
+		{"package custom\n\ndeny if input.args.replicas == 3", "data.custom.deny", ""}, // not a set: it would never deny
+		{"package aegis\n\nfits(rule, value) if value == 0", "must be in package custom", ""},
+		{"package custom.more\n\ndeny if true", "must be in package custom", ""},
+		{"package custom\n\ndeny if", "own.rego", ""},
+	} {
+		os.WriteFile(filepath.Join(dir, "own.rego"), []byte(cmp.Or(c.own, "package custom")), 0o600)
+		pol, err := loadPolicy(context.Background(), path)
+		if c.loadErr != "" {
+			if err == nil || !strings.Contains(err.Error(), c.loadErr) {
+				t.Errorf("%q: got %v, want %q", c.own, err, c.loadErr)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		reasons, err := pol.check(context.Background(), scale(json.Number("3")))
+		if err != nil || strings.Join(reasons, "; ") != c.denied {
+			t.Errorf("%q: got %q %v, want %q", c.own, reasons, err, c.denied)
+		}
+	}
+	os.Remove(filepath.Join(dir, "own.rego"))
+	pol, err := loadPolicy(context.Background(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pol.check(context.Background(), scale(json.Number("0."+strings.Repeat("0", 1_000_050)+"1"))); err == nil {
+		t.Error("a number that makes OPA panic must be an error")
+	}
+	os.Remove(filepath.Join(dir, "aegis.rego"))
+	if _, err := loadPolicy(context.Background(), path); err == nil {
+		t.Error("loaded a policy without aegis.rego")
 	}
 }
 

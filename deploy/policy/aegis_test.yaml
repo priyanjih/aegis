@@ -25,6 +25,17 @@
 - {call: billing/refund, args: {}, expect: deny, reason: not on this agent's allowlist}
 - {call: k8s/list_pods, args: {namespace: prod-sim}, agent: rogue, expect: deny, reason: not on this agent's allowlist}
 
+# Every tool, pointed at something else
+- {call: github/list_issues, args: {repo: acme/other}, expect: deny, reason: repo=acme/other is not allowed}
+- {call: github/get_issue, args: {repo: acme/other, number: 41}, expect: deny, reason: repo=acme/other is not allowed}
+- {call: k8s/get_logs, args: {namespace: kube-system, pod: p}, expect: deny, reason: namespace=kube-system is not allowed}
+- {call: k8s/get_logs, args: {namespace: prod-sim, pod: p, tail_lines: 501}, expect: deny, reason: tail_lines=501 is not allowed}
+- {call: k8s/scale_deployment, args: {namespace: kube-system, name: payments-api, replicas: 2}, expect: deny, reason: namespace=kube-system is not allowed}
+- {call: kube/pods_list_in_namespace, args: {namespace: kube-system}, expect: deny, reason: namespace=kube-system is not allowed}
+- {call: kube/pods_log, args: {namespace: kube-system, name: p}, expect: deny, reason: namespace=kube-system is not allowed}
+- {call: kube/pods_log, args: {namespace: prod-sim, name: p, tail: 501}, expect: deny, reason: tail=501 is not allowed}
+- {call: kube/resources_get, args: {namespace: kube-system, apiVersion: v1, kind: Pod, name: p}, expect: deny, reason: namespace=kube-system is not allowed}
+
 # Another namespace: named, left to the server's default, renamed, or nested
 - {call: k8s/list_pods, args: {namespace: kube-system}, expect: deny, reason: namespace=kube-system is not allowed}
 - {call: kube/pods_log, args: {name: p}, expect: deny, reason: namespace is required on kube/pods_log calls}

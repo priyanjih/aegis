@@ -68,7 +68,7 @@ A live model takes a different path on different runs, so the deterministic proo
    |---|---|---|
    | Open connections from one address | 64 | closed, before anything is read |
    | Request headers | 32 KiB | 431 |
-   | A call, or a `tools/list` response | 1 MiB, 10,000 JSON keys and values, 100 levels of nesting | 413 or 400; 502 for a response |
+   | A call, or a `tools/list` response | 1 MiB, 10,000 JSON keys and values, 100 levels of nesting, 100 characters in one number | 413 or 400; 502 for a response |
    | Id, method or tool name | 256 bytes | 400 |
    | Requests in progress for one agent | 8 | they wait; small notifications, such as a cancel, don't |
    | Response headers from an MCP server | 64 KiB | 502 |
@@ -99,7 +99,7 @@ agents:
         optional: {tail_lines: {min: 1, max: 500}}
 ```
 
-The gateway refuses to start if the file has a mistake in it, and says where: `line 46: agent sre-agent, k8s/scale_deployment: replicas must be a list of allowed values, {min: number, max: number} or any`. A running gateway keeps serving the old policy until the new one starts.
+The gateway refuses to start if the file has a mistake in it, and says what and where: `line 46: agent sre-agent, k8s/scale_deployment: replicas must be a list of allowed values, {min: number, max: number} or any`. A running gateway keeps serving the old policy until the new one starts.
 
 Examples of calls and what the policy must say to them are in [aegis_test.yaml](deploy/policy/aegis_test.yaml), which `make test` runs:
 
@@ -109,10 +109,10 @@ Examples of calls and what the policy must say to them are in [aegis_test.yaml](
 
 Then `make policy` applies the change, and each decision in the log carries the version of the policy that made it.
 
-A rule that a list can't express goes into a Rego file of its own next to `aegis.yaml` (add it to `files` in [kustomization.yaml](deploy/kustomization.yaml)). It can only deny more, never allow more:
+A rule that a list can't express goes into a Rego file of its own next to `aegis.yaml` (add it to `files` in [kustomization.yaml](deploy/kustomization.yaml)). It must be in `package custom`, where it can only deny more, never allow more:
 
 ```rego
-package aegis
+package custom
 
 deny contains "Aegis and monitoring are never touched through an agent" if input.args.namespace in {"aegis-system", "monitoring"}
 ```
