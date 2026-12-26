@@ -137,7 +137,8 @@ connection   at most 64 open per address                                   else 
 headers      at most 32 KiB, within 10 s                                   else 431
 identity     workload token (TokenReview), then user token (JWKS)          else 401 / 403
 queue        8 requests in progress per agent                              else wait
-size         at most 1 MiB, 10,000 keys and values, 100 levels, UTF-8      else 413 / 400
+size         at most 1 MiB, 10,000 keys and values, 100 levels,            else 413 / 400
+             100 characters in one number, UTF-8
 decode       exact keys, no two that differ only in case                   else 400
 policy       agent ∩ user, tool, arguments (OPA)                           else JSON-RPC error
 forward      re-encoded from what was checked, both tokens removed
@@ -277,7 +278,8 @@ User permissions come from a directory-backed claim (groups or roles), not from 
 ### Phase 2c: a policy people can write
 Found while testing live: `scale_deployment` had an upper limit but no lower one, so an allowed call could switch a service off; an argument with an unknown name passed; and a mistyped rule was silently ignored. All three came from the format, which listed allowed values once per agent for any tool.
 - [x] Each tool lists its arguments with a list of values, a range or `any`. Whatever isn't written is denied, including an argument nobody thought of.
-- [x] A mistake in `aegis.yaml` stops the gateway from starting and names the line.
+- [x] A mistake in `aegis.yaml` stops the gateway from starting and says where it is. Only plain YAML is accepted: text keys, no tags, no merge keys, so that the gateway and OPA can't read the file differently.
+- [x] Custom Rego rules live in `package custom` and can only deny more.
 - [x] Example calls in `aegis_test.yaml`, so that a policy and its tests are written in the same language.
 - [x] `k8s-tools` may scale only `payments-api` in Kubernetes too, in case the tool server is the attacker.
 - [ ] A schema file, so that editors suggest fields and mark mistakes while typing.

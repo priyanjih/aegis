@@ -24,7 +24,6 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"os"
-	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -42,6 +41,7 @@ const (
 	maxBody     = 1 << 20  // bytes in a request, or in a tools/list response
 	maxItems    = 10_000   // JSON keys and values in a request or a tools/list response; a normal call has about 20
 	maxDepth    = 100      // levels of nesting in one message
+	maxNumber   = 100      // characters in one number; comparing one of a million digits takes the policy seconds
 	maxName     = 256      // bytes in an id, a method or a tool name, which answers and logs repeat
 	maxReason   = 1 << 10  // bytes in one reason for a denial
 	maxInFlight = 8        // MCP requests per agent at a time, small notifications aside; more wait their turn
@@ -73,7 +73,7 @@ type agentConfig struct {
 	Identity    string                `yaml:"identity"` // as TokenReview names the pod's ServiceAccount
 	Mode        string                `yaml:"mode"`
 	IdpAgent    string                `yaml:"idp_agent"`    // the provider's agent claim must equal this
-	RequireUser bool                  `yaml:"require_user"` // applied by aegis.rego, like the tools
+	RequireUser yaml.Node             `yaml:"require_user"` // applied by aegis.rego, like the tools
 	Tools       map[string]toolConfig `yaml:"tools"`
 }
 
@@ -174,17 +174,7 @@ func setup(ctx context.Context, path string, log *slog.Logger) (http.Handler, er
 	if cfg.Identity.Audience == "" {
 		return nil, errors.New("identity.audience is required")
 	}
-	files := []string{path}
-	modules, _ := filepath.Glob(filepath.Join(filepath.Dir(path), "*.rego"))
-	for _, m := range modules {
-		if !strings.HasSuffix(m, "_test.rego") {
-			files = append(files, m)
-		}
-	}
-	if len(files) == 1 {
-		return nil, fmt.Errorf("no .rego policy next to %s", path)
-	}
-	pol, err := loadPolicy(ctx, files)
+	pol, err := loadPolicy(ctx, path)
 	if err != nil {
 		return nil, err
 	}
@@ -198,9 +188,16 @@ func setup(ctx context.Context, path string, log *slog.Logger) (http.Handler, er
 }
 
 // parseConfig reads aegis.yaml and refuses anything it doesn't understand. The
-// policy engine loads the same file with the same YAML library, but would take a
-// mistyped word for a rule that never applies.
+// policy engine loads the same file on its own, and would take a mistyped word for
+// a rule that never applies.
 func parseConfig(raw []byte) (*config, error) {
+	var doc yaml.Node
+	if err := yaml.Unmarshal(raw, &doc); err != nil {
+		return nil, err
+	}
+	if err := plainYAML(&doc); err != nil {
+		return nil, err
+	}
 	var cfg config
 	dec := yaml.NewDecoder(bytes.NewReader(raw))
 	dec.KnownFields(true)
@@ -210,21 +207,22 @@ func parseConfig(raw []byte) (*config, error) {
 	if err := dec.Decode(new(yaml.Node)); err != io.EOF {
 		return nil, errors.New("more than one YAML document")
 	}
-	for name := range cfg.Servers {
-		if strings.Contains(name, "/") {
-			return nil, fmt.Errorf("server name %q contains a slash", name)
-		}
-	}
 	seen := map[string]bool{"": true}
 	for name, a := range cfg.Agents {
 		if seen[a.Identity] {
 			return nil, fmt.Errorf("agent %s: identity %q is empty or used twice", name, a.Identity)
 		}
 		seen[a.Identity] = true
+		if a.Mode != "" && a.Mode != "enforce" && a.Mode != "observe" {
+			return nil, fmt.Errorf("agent %s: mode %q, want enforce or observe", name, a.Mode)
+		}
+		if a.RequireUser.Kind != 0 && a.RequireUser.ShortTag() != "!!bool" { // "no" is text
+			return nil, fmt.Errorf("line %d: agent %s: require_user must be true or false", a.RequireUser.Line, name)
+		}
 		for tool, t := range a.Tools {
-			server, _, _ := strings.Cut(tool, "/")
-			if _, ok := cfg.Servers[server]; !ok {
-				return nil, fmt.Errorf("agent %s: tool %q: want <server>/<tool>, with a server listed under servers", name, tool)
+			server, rest, _ := strings.Cut(tool, "/")
+			if _, ok := cfg.Servers[server]; !ok || rest == "" || strings.Contains(rest, "*") {
+				return nil, fmt.Errorf("agent %s: tool %q: want <server>/<tool>, with a server listed under servers and no wildcard", name, tool)
 			}
 			for _, rules := range []map[string]yaml.Node{t.Args, t.Optional} {
 				for arg, rule := range rules {
@@ -241,6 +239,32 @@ func parseConfig(raw []byte) (*config, error) {
 		}
 	}
 	return &cfg, nil
+}
+
+// plainYAML refuses the parts of YAML that this program and the policy engine could
+// read differently (keys that aren't text, explicit tags), merge keys, which can hide
+// a mistyped word, and keys without a value.
+func plainYAML(n *yaml.Node) error {
+	if n.Style&yaml.TaggedStyle != 0 {
+		return fmt.Errorf("line %d: tags such as %s are not supported", n.Line, n.Tag)
+	}
+	if n.Kind == yaml.MappingNode {
+		for i := 0; i < len(n.Content); i += 2 {
+			key, value := n.Content[i], n.Content[i+1]
+			if key.ShortTag() != "!!str" {
+				return fmt.Errorf("line %d: the key %s must be text (in quotes), and << is not supported", key.Line, key.Value)
+			}
+			if value.Kind == yaml.ScalarNode && value.ShortTag() == "!!null" {
+				return fmt.Errorf("line %d: %s has no value", key.Line, key.Value)
+			}
+		}
+	}
+	for _, c := range n.Content {
+		if err := plainYAML(c); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // validRule reports whether n is a rule that aegis.rego can apply to an argument.
@@ -280,13 +304,9 @@ func newHandler(cfg *config, ids *tokenReviewer, pol *policy, log *slog.Logger) 
 	}
 	g := &gateway{ids: ids, users: users, pol: pol, names: map[string]string{}, modes: map[string]string{}, idpAgent: map[string]string{}, slots: map[string]chan struct{}{}, log: log}
 	for name, a := range cfg.Agents {
-		mode := cmp.Or(a.Mode, "enforce")
-		if mode != "enforce" && mode != "observe" {
-			return nil, fmt.Errorf("agent %s: mode %q, want enforce or observe", name, a.Mode)
-		}
 		agent := a.Identity
 		g.names[agent] = name
-		g.modes[agent], g.idpAgent[agent] = mode, a.IdpAgent
+		g.modes[agent], g.idpAgent[agent] = cmp.Or(a.Mode, "enforce"), a.IdpAgent
 		g.slots[agent] = make(chan struct{}, maxInFlight)
 	}
 	mux := http.NewServeMux()
@@ -393,15 +413,22 @@ func encodeJSON(v any) ([]byte, error) {
 	return bytes.TrimSuffix(b.Bytes(), []byte("\n")), err
 }
 
-// measure counts the keys and values in JSON text, and its levels of nesting,
+// measure finds the number of keys and values in JSON text, its levels of nesting
+// and the length of its longest number,
 // without decoding it. In memory, 1 MiB of tiny objects takes about 95 MiB and
 // 1 MiB of text about 1 MiB, so the size alone doesn't say what decoding will cost.
 // Text that isn't valid JSON may be miscounted, but the decoder refuses it before
 // building anything.
-func measure(b []byte) (items, depth int) {
-	inString, level := false, 0
+func measure(b []byte) (items, depth, longest int) {
+	inString, level, number := false, 0, 0
 	for i := 0; i < len(b); i++ {
-		switch c := b[i]; {
+		c := b[i]
+		if inString || !isNumeric(c) {
+			number = 0
+		} else if number++; number > longest {
+			longest = number
+		}
+		switch {
 		case c == '\\':
 			i++ // only valid inside a string: skip the escaped character
 		case c == '"':
@@ -417,7 +444,11 @@ func measure(b []byte) (items, depth int) {
 			level--
 		}
 	}
-	return items, depth
+	return items, depth, longest
+}
+
+func isNumeric(c byte) bool {
+	return c >= '0' && c <= '9' || c == '.' || c == '-' || c == '+' || c == 'e' || c == 'E'
 }
 
 // decodeObject decodes one JSON object, refusing one that would take too much
@@ -429,12 +460,15 @@ func decodeObject(b []byte) (map[string]any, error) {
 	if !utf8.Valid(b) {
 		return nil, errors.New("not valid UTF-8")
 	}
-	items, depth := measure(b)
+	items, depth, longest := measure(b)
 	if items > maxItems {
 		return nil, fmt.Errorf("%d JSON keys and values, more than the limit of %d", items, maxItems)
 	}
 	if depth > maxDepth {
 		return nil, fmt.Errorf("%d levels of nesting, more than the limit of %d", depth, maxDepth)
+	}
+	if longest > maxNumber {
+		return nil, fmt.Errorf("a number of %d characters, more than the limit of %d", longest, maxNumber)
 	}
 	dec := json.NewDecoder(bytes.NewReader(b))
 	dec.UseNumber() // re-encoding must not change numbers (ids, counts)
@@ -730,7 +764,7 @@ func filterToolsList(resp *http.Response) error {
 				continue
 			}
 			event := bytes.TrimRight(payload, "\r\n")
-			items, _ := measure(event)
+			items, _, _ := measure(event)
 			if total += items; total > maxItems {
 				return fmt.Errorf("tools/list events: more than %d JSON keys and values", maxItems)
 			}
