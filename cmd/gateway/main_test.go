@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -179,6 +180,7 @@ agents:
 		// AEG-32: keys that differ only in case. The gateway used to read the
 		// last one case-insensitively while the server read the exact key.
 		{"method shadowed", "sre", "", `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_secret","arguments":{}},"Method":"ping"}`, 400, "differing only in case", false},
+		{"long key shadowed", "sre", "", argBody(`{"k` + strings.Repeat("1", 5000) + `":1,"K` + strings.Repeat("1", 5000) + `":2}`), 400, `11" appears twice`, false},
 		{"tool name shadowed", "sre", "", `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_secret","arguments":{},"Name":"get_logs"}}`, 400, "differing only in case", false},
 		{"arguments shadowed", "sre", "", `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_logs","arguments":{"namespace":"kube-system"},"Arguments":{"namespace":"prod-sim"}}}`, 400, "differing only in case", false},
 		{"argument key shadowed", "sre", "", `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_logs","arguments":{"namespace":"a","NAMESPACE":"b"}}}`, 400, "differing only in case", false},
@@ -250,6 +252,9 @@ agents:
 		}
 		if strings.Contains(body, "get_secret") && c.workload == "sre" && resp.StatusCode == 200 && !strings.Contains(body, "error") {
 			t.Errorf("%s: a hidden tool reached the agent: %s", c.name, body)
+		}
+		if len(body) > 4*maxReason {
+			t.Errorf("%s: the answer repeats too much of the request: %d bytes", c.name, len(body))
 		}
 	}
 
@@ -427,6 +432,36 @@ func TestHeaderLimit(t *testing.T) {
 		resp.Body.Close()
 		if resp.StatusCode != want {
 			t.Errorf("%d bytes of headers: got %d, want %d", size, resp.StatusCode, want)
+		}
+	}
+}
+
+// After a 101 the proxy would copy bytes both ways, so an agent could send any
+// tools/call unseen. This server agrees to every upgrade it is asked for.
+func TestNoUpgrade(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Upgrade") != "" || r.Header.Get("Connection") != "" {
+			t.Errorf("the upgrade was forwarded: %v", r.Header)
+			w.Header().Set("Connection", "Upgrade")
+			w.Header().Set("Upgrade", r.Header.Get("Upgrade"))
+			w.WriteHeader(http.StatusSwitchingProtocols)
+		}
+	}))
+	defer up.Close()
+	target, _ := url.Parse(up.URL + "/mcp")
+	gw := httptest.NewServer(proxyTo(target, nil))
+	defer gw.Close()
+	for _, method := range []string{http.MethodGet, http.MethodPost} {
+		req, _ := http.NewRequest(method, gw.URL, nil)
+		req.Header.Set("Connection", "Upgrade")
+		req.Header.Set("Upgrade", "websocket")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != 200 {
+			t.Errorf("%s with an upgrade: got %d, want a plain 200", method, resp.StatusCode)
 		}
 	}
 }
